@@ -11,7 +11,12 @@ import type { ContextStore, TraceIdLike } from "../context/index.js";
 import type { ActivityContext } from "../contracts/context.js";
 import type { EventEnvelope } from "../contracts/events.js";
 import type { SpanRecord } from "../contracts/otel-spans.js";
-import { ContractError, GovernanceAPIError, OpenBoxAuthError } from "../errors/index.js";
+import {
+  ContractError,
+  GovernanceAPIError,
+  GovernanceRefusalError,
+  OpenBoxAuthError
+} from "../errors/index.js";
 import type { BuildEvaluatePayloadResult } from "../wire/evaluate-payload.js";
 
 export interface HookEvaluationInput {
@@ -50,11 +55,14 @@ export interface BoundHookContext {
  * is TS-specific: unlike Python's client, `OpenBoxClient.evaluate` can throw
  * an auth/signing error for a persistent 401/403 (see errors/index.ts) —
  * every preflight-stopping condition must go through the same adapter seam.
+ * A Core refusal (`GovernanceRefusalError`: 401/402/403 or `refusal: true`)
+ * is one of them.
  */
 export function isFailClosedCondition(error: unknown): boolean {
   return (
     error instanceof ContractError ||
     error instanceof GovernanceAPIError ||
+    error instanceof GovernanceRefusalError ||
     error instanceof OpenBoxAuthError
   );
 }

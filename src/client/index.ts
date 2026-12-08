@@ -28,6 +28,7 @@ import {
 import type { JsonValue } from "../contracts/results.js";
 import {
   GovernanceAPIError,
+  GovernanceRefusalError,
   OpenBoxAuthError,
   OpenBoxConfigError,
   OpenBoxNetworkError,
@@ -707,9 +708,8 @@ export class OpenBoxClient {
       return this.networkFailure(`Governance API unreachable: ${errorMessage(e)}`, payload);
     }
 
-    if (response.status === 401 || response.status === 403) {
-      return this.rejectAuthFailure("evaluate", response, prepared);
-    }
+    const refusal = await readRefusal(response);
+    if (refusal) return this.refuse("evaluate", response, prepared, refusal);
     this.consecutiveAuthFailures = 0;
     if (prepared.contractVersion === 3 && isV3ContractError(response)) {
       throw await this.v3ContractError("evaluate", response);
@@ -723,6 +723,8 @@ export class OpenBoxClient {
     } catch (e) {
       return this.networkFailure(`Governance API returned unparseable body: ${errorMessage(e)}`, payload);
     }
+    const bodyRefusal = refusalFromBody(response.status, data);
+    if (bodyRefusal) return this.refuse("evaluate", response, prepared, bodyRefusal);
     const result = EvaluationResult.fromDict((data ?? {}) as Dict);
     if (verdictShouldStop(result.verdict)) {
       this.logger.info(`Governance blocked: ${result.reason} (policy: ${result.policyId})`);
@@ -743,6 +745,36 @@ export class OpenBoxClient {
       (this.onApiError === "fail_closed_destructive" && payloadHasDestructiveSpan(payload));
     if (failClosed) throw new GovernanceAPIError(reason);
     return EvaluationResult.fallbackAllow(reason);
+  }
+
+  /**
+   * Core's refusal contract: a deliberate refusal always blocks with Core's
+   * `message` + `refusal_reason` + status — never retried, `onApiError` not
+   * consulted. A 401/403 still runs the auth diagnostics (loud log, v3 token
+   * invalidation, signing reason mapping) and keeps that error as `cause`.
+   */
+  private async refuse(
+    op: RuntimeOperation,
+    response: Response,
+    prepared: PreparedRequest,
+    refusal: Refusal
+  ): Promise<never> {
+    let cause: unknown;
+    if (response.status === 401 || response.status === 403) {
+      cause = await this.rejectAuthFailure(op, response, prepared).catch((e: unknown) => e);
+    } else {
+      this.logger.error(
+        `OpenBox ${op} refused by Core (HTTP ${refusal.status}` +
+          `${refusal.refusalReason ? ` ${refusal.refusalReason}` : ""}): ${refusal.message}. ` +
+          "Blocking regardless of onApiError; not retried."
+      );
+    }
+    throw new GovernanceRefusalError(refusal.message, {
+      httpStatus: refusal.status,
+      refusalReason: refusal.refusalReason,
+      upgradeUrl: refusal.upgradeUrl,
+      cause
+    });
   }
 
   /**
@@ -859,9 +891,8 @@ export class OpenBoxClient {
     // mirrors evaluate()'s 401/403 handling exactly (previously only evaluate
     // had this fix; approval polling treated EVERY non-200, including
     // 401/403, as a retryable "still pending" failure).
-    if (response.status === 401 || response.status === 403) {
-      return this.rejectAuthFailure("approval", response, prepared);
-    }
+    const refusal = await readRefusal(response);
+    if (refusal) return this.refuse("approval", response, prepared, refusal);
     if (prepared.contractVersion === 3 && isV3ContractError(response)) {
       throw await this.v3ContractError("approval", response);
     }
@@ -876,6 +907,8 @@ export class OpenBoxClient {
       this.logger.warn(`Failed to parse approval response: ${errorMessage(e)}`);
       return null;
     }
+    const bodyRefusal = refusalFromBody(response.status, data);
+    if (bodyRefusal) return this.refuse("approval", response, prepared, bodyRefusal);
     const dict = (data ?? {}) as Dict;
     checkExpiration(dict);
     return ApprovalResult.fromDict(dict);
@@ -1111,6 +1144,56 @@ export class OpenBoxClient {
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** A deliberate refusal from Core (see `OpenBoxClient.refuse`). */
+interface Refusal {
+  status: number;
+  message: string;
+  refusalReason: string | null;
+  upgradeUrl: string | null;
+}
+
+const REFUSAL_STATUSES = new Set([401, 402, 403]);
+
+function stringField(body: unknown, key: string): string | null {
+  if (typeof body !== "object" || body === null) return null;
+  const value = (body as Dict)[key];
+  return typeof value === "string" && value ? value : null;
+}
+
+/**
+ * Classify a parsed body: a refusal is status 401/402/403 or `refusal: true`
+ * (which wins over the status class). Lenient: a missing or non-object body
+ * still refuses on the status. Classify on `refusal`/`refusal_reason` only —
+ * Core's `reason` means different things in different bodies.
+ */
+function refusalFromBody(status: number, body: unknown): Refusal | null {
+  const flagged =
+    typeof body === "object" && body !== null && (body as Dict)["refusal"] === true;
+  if (!flagged && !REFUSAL_STATUSES.has(status)) return null;
+  return {
+    status,
+    message: stringField(body, "message") ?? `HTTP ${status}`,
+    refusalReason: stringField(body, "refusal_reason"),
+    upgradeUrl: stringField(body, "upgrade_url")
+  };
+}
+
+/**
+ * Read a non-200 response for a refusal without consuming it (a clone is
+ * read), so the auth/contract-error paths can still read the body.
+ */
+async function readRefusal(response: Response): Promise<Refusal | null> {
+  if (response.status === 200) return null;
+  const text = await safeText(response.clone());
+  let body: unknown = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = null;
+  }
+  return refusalFromBody(response.status, body);
 }
 
 async function safeText(response: Response): Promise<string | null> {

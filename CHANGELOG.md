@@ -21,6 +21,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `ApprovalTimeoutError` (class unchanged) now says the approval is still pending on
   the OpenBox platform and that the operation did not run.
 
+### Changed
+
+- Core refusals always block (PROD-926). HTTP 401, 402 or 403, or any body with
+  `refusal: true`, on evaluate or the approval poll throws the new
+  `GovernanceRefusalError` (a `GovernanceBlockedError` with verdict HALT) carrying
+  Core's `message`, `refusal_reason`, the status and any `upgrade_url`. It is never
+  retried and `onApiError` does not apply. The body is parsed leniently: a missing or
+  non-JSON body still refuses on the status. **Behaviour change:** a 401/403 used to
+  throw `GovernanceAPIError` / `OpenBoxSigningError` / `OpenBoxAssertionError` /
+  `OpenBoxWorkloadAuthError` directly; that error is now the refusal's `cause` (the
+  loud log and the v3 token invalidation are unchanged). A 402 under `fail_open` used
+  to fail open on v1/v2.
+
 ## [2.1.0] - 2026-10-01
 
 ### Fixed

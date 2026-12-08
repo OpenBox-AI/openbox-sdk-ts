@@ -202,7 +202,8 @@ describe("authority refresh", () => {
 
     // Core rejects the old token after an activation change.
     endpoints.evaluate = () => jsonResponse(401, { code: 401, message: "invalid token or agent identity" });
-    await expect(client.evaluate(PAYLOAD)).rejects.toMatchObject({ stage: "runtime", httpStatus: 401 });
+    const refused = await client.evaluate(PAYLOAD).catch((e: unknown) => e);
+    expect(refused).toMatchObject({ httpStatus: 401, cause: { stage: "runtime", httpStatus: 401 } });
     expect(client.workloadIdentityMetadata()).toBeNull();
     expect(endpoints.callsTo(EVALUATE_PATH_V3)).toHaveLength(2); // rejected op not replayed
 
@@ -327,7 +328,7 @@ describe("races never restore obsolete or closed state", () => {
 
     await client.refreshWorkloadIdentity(); // publishes access-token-2
     slowRejection.resolve(jsonResponse(401, {}));
-    await expect(stale).rejects.toMatchObject({ stage: "runtime" });
+    await expect(stale).rejects.toMatchObject({ cause: { stage: "runtime" } });
 
     endpoints.evaluate = () => jsonResponse(200, { verdict: "allow" });
     await client.evaluate(PAYLOAD);

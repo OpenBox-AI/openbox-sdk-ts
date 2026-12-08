@@ -126,6 +126,48 @@ export class GovernanceBlockedError extends OpenBoxError {
 }
 
 /**
+ * Raised when OpenBox Core deliberately refuses a governance request: HTTP 401,
+ * 402 or 403, or any error body with `refusal: true` (Core's refusal contract —
+ * e.g. `AUTH_REJECTED`, `EVALUATION_CAP_REACHED`, `LICENSE_INVALID`). A refusal
+ * is not an outage: it always blocks, is never retried, and `onApiError` does
+ * not apply. The verdict is HALT because the same request is refused again
+ * until something outside the SDK changes (a key, a plan, a licence).
+ *
+ * `reason` carries Core's `message`; `url` (= `upgradeUrl`) carries Core's
+ * `upgrade_url` when present. For 401/403 the SDK's specific auth/signing error
+ * is kept as `cause`.
+ */
+export class GovernanceRefusalError extends GovernanceBlockedError {
+  readonly httpStatus: number;
+  readonly refusalReason: string | null;
+  readonly upgradeUrl: string | null;
+
+  constructor(
+    message: string,
+    options: {
+      httpStatus: number;
+      refusalReason?: string | null;
+      upgradeUrl?: string | null;
+      cause?: unknown;
+    }
+  ) {
+    const refusalReason = options.refusalReason ?? null;
+    const upgradeUrl = options.upgradeUrl ?? null;
+    const detail = refusalReason ? `HTTP ${options.httpStatus}, ${refusalReason}` : `HTTP ${options.httpStatus}`;
+    super(
+      "halt",
+      `OpenBox Core refused the request (${detail}): ${message}` +
+        (upgradeUrl ? ` Upgrade: ${upgradeUrl}` : ""),
+      upgradeUrl ?? ""
+    );
+    this.httpStatus = options.httpStatus;
+    this.refusalReason = refusalReason;
+    this.upgradeUrl = upgradeUrl;
+    if (options.cause !== undefined) this.cause = options.cause;
+  }
+}
+
+/**
  * Raised when governance halts execution (HALT verdict) — the framework adapter
  * decides how to stop future work.
  */

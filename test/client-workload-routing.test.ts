@@ -24,6 +24,7 @@ import {
 import type { OnApiError } from "../src/config/index.js";
 import {
   GovernanceAPIError,
+  GovernanceRefusalError,
   OpenBoxAuthError,
   OpenBoxConfigError,
   OpenBoxInsecureURLError,
@@ -232,7 +233,9 @@ describe("no protocol downgrade, under every outage policy", () => {
       arrange(endpoints);
       const client = workloadClient(endpoints, { onApiError: policy });
 
-      const error: unknown = await client.evaluate(PAYLOAD).catch((e: unknown) => e);
+      const thrown: unknown = await client.evaluate(PAYLOAD).catch((e: unknown) => e);
+      // A runtime 401/403 is a Core refusal; the workload diagnostics ride along as its cause.
+      const error = thrown instanceof GovernanceRefusalError ? thrown.cause : thrown;
       expect(error).toBeInstanceOf(OpenBoxWorkloadAuthError);
       expect(error).toBeInstanceOf(OpenBoxAuthError);
       expect((error as Error).message).toMatch(pattern);
@@ -414,7 +417,9 @@ describe("approval polling and validation on v3", () => {
     const endpoints = new WorkloadFakeEndpoints();
     const client = workloadClient(endpoints);
     endpoints.approval = () => jsonResponse(401, {});
-    await expect(client.pollApproval("wf", "run", "act")).rejects.toBeInstanceOf(OpenBoxWorkloadAuthError);
+    const refused = await client.pollApproval("wf", "run", "act").catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(GovernanceRefusalError);
+    expect((refused as Error).cause).toBeInstanceOf(OpenBoxWorkloadAuthError);
     endpoints.approval = () => jsonResponse(400, {});
     await expect(client.pollApproval("wf", "run", "act")).rejects.toBeInstanceOf(GovernanceAPIError);
     endpoints.approval = () => jsonResponse(503, {});

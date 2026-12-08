@@ -14,7 +14,7 @@ import { FakeAdapter } from "../src/conformance/index.js";
 import { ContextStore } from "../src/context/index.js";
 import { ActivityContext } from "../src/contracts/context.js";
 import { workflowStarted } from "../src/contracts/event-factories.js";
-import { GovernanceHaltError } from "../src/errors/index.js";
+import { GovernanceHaltError, GovernanceRefusalError } from "../src/errors/index.js";
 import { OpenBoxWorkloadAuthError } from "../src/errors/workload.js";
 import { installFetchHttpGovernancePatch } from "../src/instrumentation/fetch-http-governance-patch.js";
 import { OpenBoxRuntime } from "../src/runtime/index.js";
@@ -81,7 +81,9 @@ describe("OpenBoxRuntime with a keycloak_workload config", () => {
     const runtime = new OpenBoxRuntime(config, {
       client: OpenBoxClient.fromConfig(config, { fetchImpl: endpoints.fetchImpl, logger: recordingLogger() })
     });
-    await expect(runtime.evaluateLifecycle(workflowStarted(WF))).rejects.toMatchObject({ stage: "runtime" });
+    const error = await runtime.evaluateLifecycle(workflowStarted(WF)).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(GovernanceRefusalError);
+    expect((error as Error).cause).toMatchObject({ stage: "runtime" });
   });
 
   it("turns a hook-preflight acquisition failure into a fail-closed HALT via the adapter", async () => {

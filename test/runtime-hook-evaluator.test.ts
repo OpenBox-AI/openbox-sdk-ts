@@ -6,7 +6,12 @@ import { FakeAdapter, FakeCore } from "../src/conformance/index.js";
 import { ContextStore } from "../src/context/index.js";
 import { ActivityContext } from "../src/contracts/context.js";
 import { Verdict } from "../src/contracts/results.js";
-import { GovernanceBlockedError, GovernanceHaltError, OpenBoxSigningError } from "../src/errors/index.js";
+import {
+  GovernanceBlockedError,
+  GovernanceHaltError,
+  GovernanceRefusalError,
+  OpenBoxSigningError
+} from "../src/errors/index.js";
 import { AgentIdentity } from "../src/identity/index.js";
 import { OpenBoxRuntime } from "../src/runtime/index.js";
 
@@ -208,7 +213,8 @@ describe("OpenBoxRuntime.preflight — fail-open vs fail-closed", () => {
     expect(adapter.calls.map((c) => c.kind)).toStrictEqual(["raiseHookBlocked"]);
     // The underlying cause is recorded on the synthetic HALT result for diagnostics.
     const blockedResult = adapter.calls[0]!.result;
-    expect(blockedResult.raw["error_type"]).toBe(OpenBoxSigningError.name);
+    expect(blockedResult.raw["error_type"]).toBe(GovernanceRefusalError.name);
+    expect(String(blockedResult.raw["fail_closed_error"])).toContain("HTTP 401");
   });
 });
 
