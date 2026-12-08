@@ -53,6 +53,7 @@ describe("mapSigningError", () => {
 describe("error messages", () => {
   it("ApprovalTimeoutError includes the budget when known", () => {
     expect(new ApprovalTimeoutError(5000).message).toContain("5000");
+    expect(new ApprovalTimeoutError(5000).message).toContain("still pending on the OpenBox platform");
     expect(new ApprovalTimeoutError().message).toContain("timed out");
   });
 

@@ -137,7 +137,14 @@ export class CoreAdapter implements FrameworkAdapter {
         )}) — failing safe (operation not run)`
       );
     }
-    const approval = await this.poller.waitForDecision(ids.workflowId, ids.runId, ids.activityId);
+    // The verdict's approval_expiration_time is the approval's lifetime: the
+    // wait lasts that long unless the caller set a shorter client limit.
+    const approval = await this.poller.waitForDecision(
+      ids.workflowId,
+      ids.runId,
+      ids.activityId,
+      result.approvalExpirationTime
+    );
     if (approval.allowShaped) return;
     if (approval.expired) {
       throw new ApprovalExpiredError(approval.reason ?? "Approval window expired");

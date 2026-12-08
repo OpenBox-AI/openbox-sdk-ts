@@ -94,3 +94,60 @@ describe("ApprovalPoller.waitForDecision — abortSignal (shutdown cancellation)
     expect(pollCount).toBe(1); // no further poll is issued after the abort
   });
 });
+
+describe("ApprovalPoller.waitForDecision — the approval's own expiry is the default bound", () => {
+  const inMs = (ms: number): string => new Date(Date.now() + ms).toISOString();
+  const pendingUntil = (iso: string): ApprovalResult =>
+    ApprovalResult.fromDict({ action: "require-approval", approval_expiration_time: iso });
+
+  it("keeps waiting past the fallback limit while Core's expiry is still ahead, then returns the decision", async () => {
+    const expiry = inMs(60_000);
+    let polls = 0;
+    const poller = new ApprovalPoller(
+      fakeClient(() => {
+        polls += 1;
+        // Still pending well past the 5 ms fallback, then approved.
+        return Promise.resolve(
+          polls < 15 ? pendingUntil(expiry) : ApprovalResult.fromDict({ action: "allow" })
+        );
+      }),
+      { pollIntervalMs: 1, fallbackMaxWaitMs: 5 }
+    );
+    const result = await poller.waitForDecision("wf", "run", "act", expiry);
+    expect(result.allowShaped).toBe(true);
+    expect(polls).toBe(15);
+  });
+
+  it("ends as EXPIRED (not a client timeout) when Core's expiry passes and polls keep failing", async () => {
+    const poller = new ApprovalPoller(fakeClient(() => Promise.resolve(null)), {
+      pollIntervalMs: 2,
+      fallbackMaxWaitMs: 5,
+      maxConsecutiveFailures: 1000
+    });
+    const result = await poller.waitForDecision("wf", "run", "act", inMs(20));
+    expect(result.expired).toBe(true);
+    expect(result.isPending()).toBe(false);
+    expect(result.allowShaped).toBe(false);
+  });
+
+  it("applies the fallback limit only when Core reported no expiry", async () => {
+    const poller = new ApprovalPoller(fakeClient(() => Promise.resolve(PENDING)), {
+      pollIntervalMs: 1,
+      fallbackMaxWaitMs: 5
+    });
+    await expect(poller.waitForDecision("wf", "run", "act", null)).rejects.toBeInstanceOf(
+      ApprovalTimeoutError
+    );
+  });
+
+  it("a caller-set limit wins over a later expiry and says the approval is still pending", async () => {
+    const poller = new ApprovalPoller(
+      fakeClient(() => Promise.resolve(pendingUntil(inMs(60_000)))),
+      { pollIntervalMs: 1, maxWaitMs: 10 }
+    );
+    const error = await poller.waitForDecision("wf", "run", "act", inMs(60_000)).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApprovalTimeoutError);
+    expect((error as ApprovalTimeoutError).maxWaitMs).toBe(10);
+    expect((error as Error).message).toContain("still pending on the OpenBox platform");
+  });
+});

@@ -7,6 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Approval waits now last as long as the approval itself. `CoreAdapter` hands the
+  verdict's `approval_expiration_time` to `ApprovalPoller.waitForDecision` (new
+  optional 4th argument), and each poll response can update it. The wait ends when
+  Core approves, rejects or expires the approval; if the expiry passes with no
+  terminal answer (polls failing or omitting the time) it ends as expired
+  (`ApprovalExpiredError`), never as allowed.
+- New `ApprovalPollerOptions.fallbackMaxWaitMs`: a limit used only when no
+  `maxWaitMs` is set and Core reported no expiry. `maxWaitMs` keeps its meaning: a
+  caller-set client limit that wins over the expiry.
+- `ApprovalTimeoutError` (class unchanged) now says the approval is still pending on
+  the OpenBox platform and that the operation did not run.
+
 ## [2.1.0] - 2026-10-01
 
 ### Fixed

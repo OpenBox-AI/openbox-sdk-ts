@@ -303,22 +303,24 @@ type Dict = Record<string, unknown>;
 
 /** Set `expired=true` on `data` if `approval_expiration_time` is in the past. */
 export function checkExpiration(data: Dict): Dict {
-  const raw = data["approval_expiration_time"];
-  if (typeof raw !== "string" || !raw) return data;
-  try {
-    // Handle ISO `Z`, ISO offset, and space-separated DB formats. A tz-naive
-    // timestamp is assumed UTC (matching Python) — `new Date("...T00:00:00")`
-    // would otherwise parse as host-local time and mis-flag expiry by the offset.
-    let normalized = raw.replace("Z", "+00:00").replace(" ", "T");
-    if (!/[+-]\d{2}:?\d{2}$/.test(normalized)) normalized += "+00:00";
-    const expiration = new Date(normalized);
-    if (!Number.isNaN(expiration.getTime()) && Date.now() > expiration.getTime()) {
-      data["expired"] = true;
-    }
-  } catch {
-    /* parse failures are non-fatal — never raise from expiry parsing */
-  }
+  const expiresAt = parseApprovalExpiration(data["approval_expiration_time"]);
+  if (expiresAt !== null && Date.now() > expiresAt) data["expired"] = true;
   return data;
+}
+
+/**
+ * Core's `approval_expiration_time` as epoch ms, or null when absent or
+ * unparseable (never throws). Handles ISO `Z`, ISO offset, and space-separated
+ * DB formats. A tz-naive timestamp is assumed UTC (matching Python) —
+ * `new Date("...T00:00:00")` would otherwise parse as host-local time and
+ * mis-flag expiry by the offset.
+ */
+export function parseApprovalExpiration(raw: unknown): number | null {
+  if (typeof raw !== "string" || !raw) return null;
+  let normalized = raw.replace("Z", "+00:00").replace(" ", "T");
+  if (!/[+-]\d{2}:?\d{2}$/.test(normalized)) normalized += "+00:00";
+  const ms = new Date(normalized).getTime();
+  return Number.isNaN(ms) ? null : ms;
 }
 
 /** Machine reason code from Core's JSON error body, if present. */

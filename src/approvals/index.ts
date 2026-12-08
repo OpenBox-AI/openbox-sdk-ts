@@ -5,20 +5,41 @@
  * failure ceiling — but imposes NO framework retry strategy: adapters that drive
  * their own approval UX call `client.pollApproval` directly and skip this module.
  *
+ * How long it waits: until Core decides (approved / rejected) or the approval
+ * expires. The approval's lifetime is Core's — the rule's approval timeout,
+ * reported as `approval_expiration_time` on the evaluate verdict and on every
+ * poll — so by default the client waits exactly that long. A caller may set a
+ * shorter client-side limit (`maxWaitMs`); `fallbackMaxWaitMs` bounds the wait
+ * only when Core reported no expiry at all.
+ *
  * Terminal semantics:
  * - allow-shaped        → return the ApprovalResult (approved)
  * - blocking / expired  → return the ApprovalResult (caller inspects isBlocking/expired)
- * - budget exhausted    → throw ApprovalTimeoutError (client-side condition)
+ * - Core's expiry passed with no terminal answer (poll failing, or the poll
+ *   omitted the time) → return an `expired` ApprovalResult
+ * - client limit hit    → throw ApprovalTimeoutError (the approval is STILL
+ *   pending on the platform; fail closed — the operation does not run)
  * - poll failure (null) → still pending; keep polling
  */
 
-import type { OpenBoxClient } from "../client/index.js";
-import type { ApprovalResult } from "../contracts/results.js";
+import { parseApprovalExpiration, type OpenBoxClient } from "../client/index.js";
+import { ApprovalResult } from "../contracts/results.js";
 import { ApprovalRejectedError, ApprovalTimeoutError } from "../errors/index.js";
 
 export interface ApprovalPollerOptions {
   pollIntervalMs?: number;
-  maxWaitMs?: number | null; // null = poll indefinitely (bounded only by failures)
+  /**
+   * Caller-set client-side wait limit. When reached while Core still reports
+   * the approval pending, the wait throws `ApprovalTimeoutError` (fail closed).
+   * `null`/unset = no caller limit: wait for Core's decision or expiry.
+   */
+  maxWaitMs?: number | null;
+  /**
+   * Limit applied only when `maxWaitMs` is unset AND Core reported no
+   * `approval_expiration_time`, so an approval with no known lifetime cannot
+   * hang the caller forever. `null`/unset = none.
+   */
+  fallbackMaxWaitMs?: number | null;
   backoffMultiplier?: number; // 1.0 = constant interval
   maxIntervalMs?: number;
   maxConsecutiveFailures?: number;
@@ -61,6 +82,7 @@ export class ApprovalPoller {
   private readonly client: OpenBoxClient;
   private readonly intervalMs: number;
   private readonly maxWaitMs: number | null;
+  private readonly fallbackMaxWaitMs: number | null;
   private readonly backoff: number;
   private readonly maxIntervalMs: number;
   // A genuine PENDING may legitimately wait forever (maxWaitMs bounds it), but
@@ -74,6 +96,7 @@ export class ApprovalPoller {
     this.client = client;
     this.intervalMs = options.pollIntervalMs ?? 5000;
     this.maxWaitMs = options.maxWaitMs ?? null;
+    this.fallbackMaxWaitMs = options.fallbackMaxWaitMs ?? null;
     this.backoff = options.backoffMultiplier ?? 1.0;
     this.maxIntervalMs = options.maxIntervalMs ?? 60000;
     this.maxConsecutiveFailures = options.maxConsecutiveFailures ?? 60;
@@ -84,8 +107,10 @@ export class ApprovalPoller {
     return Math.min(this.intervalMs * this.backoff ** attempt, this.maxIntervalMs);
   }
 
-  private timedOut(startedAt: number): boolean {
-    return this.maxWaitMs !== null && performance.now() - startedAt >= this.maxWaitMs;
+  /** The client-side limit in force: the caller's, else the fallback when Core gave no expiry. */
+  private limitMs(expiresAt: number | null): number | null {
+    if (this.maxWaitMs !== null) return this.maxWaitMs;
+    return expiresAt === null ? this.fallbackMaxWaitMs : null;
   }
 
   private static isTerminal(result: ApprovalResult | null): boolean {
@@ -108,16 +133,19 @@ export class ApprovalPoller {
     throw error;
   }
 
-  /** Block until the approval is decided/expired, or the budget runs out. */
+  /**
+   * Block until the approval is decided or expired, or a client-side limit
+   * runs out. `expiresAt` is the evaluate verdict's `approval_expiration_time`
+   * (optional; each poll response may carry a newer one).
+   */
   async waitForDecision(
     workflowId: string,
     runId: string,
-    activityId: string
+    activityId: string,
+    expiresAt?: string | null
   ): Promise<ApprovalResult> {
     const startedAt = performance.now();
-    // Loop-invariant (maxWaitMs is readonly): round once here for the timeout
-    // error's reported budget rather than in the timed-out branch below.
-    const roundedMaxWaitMs = this.maxWaitMs !== null ? Math.round(this.maxWaitMs) : null;
+    let expiresAtMs = parseApprovalExpiration(expiresAt);
     let attempt = 0;
     let consecutiveFailures = 0;
     for (;;) {
@@ -129,12 +157,19 @@ export class ApprovalPoller {
         this.rejectIfAborted(error);
       }
       if (ApprovalPoller.isTerminal(result)) return result as ApprovalResult;
+      expiresAtMs = parseApprovalExpiration(result?.approvalExpirationTime) ?? expiresAtMs;
+      // Core's own deadline passed but no poll said so (polls failing, or the
+      // poll omitted the time): the approval is expired, not still pending.
+      if (expiresAtMs !== null && Date.now() > expiresAtMs) {
+        return ApprovalResult.fromDict({ ...(result?.raw ?? {}), expired: true });
+      }
       consecutiveFailures = result === null ? consecutiveFailures + 1 : 0;
       if (consecutiveFailures >= this.maxConsecutiveFailures) {
         throw new ApprovalTimeoutError();
       }
-      if (this.timedOut(startedAt)) {
-        throw new ApprovalTimeoutError(roundedMaxWaitMs);
+      const limitMs = this.limitMs(expiresAtMs);
+      if (limitMs !== null && performance.now() - startedAt >= limitMs) {
+        throw new ApprovalTimeoutError(Math.round(limitMs));
       }
       try {
         await sleep(this.nextInterval(attempt), this.abortSignal);

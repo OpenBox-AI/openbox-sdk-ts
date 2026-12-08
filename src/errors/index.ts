@@ -151,13 +151,25 @@ export class ApprovalExpiredError extends OpenBoxError {}
 /** Raised when a HITL approval is explicitly rejected by a human. */
 export class ApprovalRejectedError extends OpenBoxError {}
 
-/** Raised when HITL polling exceeds the configured max wait time. */
+/**
+ * Raised when the SDK stops waiting for a HITL approval on its own: the
+ * client-side wait limit ran out (`maxWaitMs` set) or Core could not be reached
+ * for the status (`maxWaitMs` null). The approval itself was NOT decided or
+ * expired by Core and may still be pending on the platform. Fail closed: the
+ * operation did not run.
+ */
 export class ApprovalTimeoutError extends OpenBoxError {
   readonly maxWaitMs: number | null;
 
   constructor(maxWaitMs: number | null = null) {
     super(
-      maxWaitMs ? `Approval polling timed out after ${maxWaitMs}ms` : "Approval polling timed out"
+      maxWaitMs
+        ? `Approval wait timed out after ${maxWaitMs}ms (the client-side wait limit): the approval ` +
+            "is still pending on the OpenBox platform, not approved, rejected or expired. Failing " +
+            "closed — the operation did not run."
+        : "Approval wait timed out: the approval status could not be read from OpenBox Core " +
+            "(repeated poll failures) and the approval may still be pending on the platform. " +
+            "Failing closed — the operation did not run."
     );
     this.maxWaitMs = maxWaitMs;
   }
