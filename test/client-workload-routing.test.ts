@@ -294,6 +294,7 @@ describe("no protocol downgrade, under every outage policy", () => {
       const error: unknown = await client.evaluate(PAYLOAD).catch((e: unknown) => e);
       expect(error).toBeInstanceOf(GovernanceAPIError);
       expect((error as Error).message).toMatch(/contract error, not an outage/);
+      expect(endpoints.callsTo(EVALUATE_PATH_V3)).toHaveLength(1); // a request error is never retried
     }
   );
 

@@ -180,7 +180,12 @@ describe("Core refusal contract — 401/402/403 or refusal: true always blocks",
         calls += 1;
         return jsonResponse(QUOTA_402, 402);
       },
-      { onApiError: "fail_open", logger: { ...silentLogger, error: (m: string) => errors.push(m) } }
+      { onApiError: "fail_open", logger: {
+        ...silentLogger,
+        error: (m: string) => {
+          errors.push(m);
+        }
+      } }
     );
     const error = await c.evaluate({}).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(GovernanceRefusalError);
@@ -234,4 +239,87 @@ describe("Core refusal contract — 401/402/403 or refusal: true always blocks",
       expect((error as GovernanceRefusalError).refusalReason).toBe("AUTH_REJECTED");
     }
   });
+});
+
+describe("outages retry inside the timeout budget; request errors do not; every fail-open logs at ERROR", () => {
+  function recording(): { logger: { warn(): void; info(): void; error(m: string): void }; errors: string[] } {
+    const errors: string[] = [];
+    return { logger: {
+        ...silentLogger,
+        error: (m: string) => {
+          errors.push(m);
+        }
+      }, errors };
+  }
+
+  it("a timeout is retried, then fail_open allows and logs an ERROR naming the timeout", async () => {
+    let calls = 0;
+    const hang = ((_url: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        calls += 1;
+        const timedOut = () => reject(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+        init?.signal?.addEventListener("abort", timedOut, { once: true });
+      })) as typeof fetch;
+    const { logger, errors } = recording();
+    const c = client(hang, { onApiError: "fail_open", timeoutSeconds: 1.2, logger });
+
+    const started = performance.now();
+    const result = await c.evaluate({});
+    expect(performance.now() - started).toBeLessThan(1600); // stays inside the budget
+    expect(calls).toBe(2);
+    expect(result.fallbackUsed).toBe(true);
+    expect(result.verdict).toBe(Verdict.ALLOW);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("action allowed without policy evaluation (fail_open)");
+    expect(errors[0]).toContain("TimeoutError");
+  });
+
+  it("a 5xx is retried with the same Idempotency-Key and recovers on the next answer", async () => {
+    const keys: (string | null)[] = [];
+    const answers = [jsonResponse({ code: 503, message: "busy" }, 503), jsonResponse({ verdict: "block", reason: "nope" })];
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+      keys.push(new Headers(init?.headers).get("Idempotency-Key"));
+      return answers.shift()!;
+    }) as typeof fetch;
+    const result = await client(fetchImpl, { onApiError: "fail_open" }).evaluate({});
+    expect(result.verdict).toBe(Verdict.BLOCK);
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it("a persistent outage under fail_closed throws after the retries", async () => {
+    let calls = 0;
+    const c = client(
+      async () => {
+        calls += 1;
+        return jsonResponse({ code: 502, message: "bad gateway" }, 502);
+      },
+      { onApiError: "fail_closed" }
+    );
+    await expect(c.evaluate({})).rejects.toBeInstanceOf(GovernanceAPIError);
+    expect(calls).toBe(3);
+  });
+
+  it.each([400, 404, 409, 413, 422])(
+    "a %i with no refusal is not retried and follows onApiError; the fail-open logs an ERROR with Core's message",
+    async (status) => {
+      let calls = 0;
+      const answer = async () => {
+        calls += 1;
+        return jsonResponse({ code: status, message: "invalid event_type" }, status);
+      };
+      const { logger, errors } = recording();
+      const result = await client(answer, { onApiError: "fail_open", logger }).evaluate({});
+      expect(result.fallbackUsed).toBe(true);
+      expect(calls).toBe(1);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain(`HTTP ${status} invalid event_type`);
+
+      await expect(client(answer, { onApiError: "fail_closed" }).evaluate({})).rejects.toBeInstanceOf(
+        GovernanceAPIError
+      );
+      expect(calls).toBe(2);
+    }
+  );
 });

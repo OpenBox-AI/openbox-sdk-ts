@@ -163,7 +163,7 @@ describe("OpenBoxRuntime.preflight — REQUIRE_APPROVAL", () => {
 
 describe("OpenBoxRuntime.preflight — fail-open vs fail-closed", () => {
   it("fail_open + network error: proceeds with a fallbackUsed ALLOW, adapter never blocked", async () => {
-    const fakeCore = new FakeCore().queueEvaluate({ networkError: "ECONNREFUSED" });
+    const fakeCore = new FakeCore().queueEvaluate(...[1, 2, 3].map(() => ({ networkError: "ECONNREFUSED" }))); // outlasts the outage retries
     const { runtime, adapter, contextStore } = build(fakeCore, { onApiError: "fail_open" });
 
     const result = await contextStore.activityScope(BOUND_CTX, () => runtime.preflight({ spans: [STARTED_SPAN] }));
@@ -173,7 +173,7 @@ describe("OpenBoxRuntime.preflight — fail-open vs fail-closed", () => {
   });
 
   it("fail_closed + network error: fails CLOSED as a synthetic HALT via adapter.raiseHookBlocked", async () => {
-    const fakeCore = new FakeCore().queueEvaluate({ networkError: "core is down" });
+    const fakeCore = new FakeCore().queueEvaluate(...[1, 2, 3].map(() => ({ networkError: "core is down" }))); // outlasts the outage retries
     const { runtime, adapter, contextStore } = build(fakeCore, { onApiError: "fail_closed" });
 
     await expect(
@@ -244,7 +244,7 @@ describe("OpenBoxRuntime.completed — never raises, never undoes the operation"
   });
 
   it("swallows an evaluate-level failure (fail_closed network error): returns null, adapter never called", async () => {
-    const fakeCore = new FakeCore().queueEvaluate({ networkError: "down" });
+    const fakeCore = new FakeCore().queueEvaluate(...[1, 2, 3].map(() => ({ networkError: "down" }))); // outlasts the outage retries
     const { runtime, adapter, contextStore } = build(fakeCore, { onApiError: "fail_closed" });
 
     const result = await contextStore.activityScope(BOUND_CTX, () => runtime.completed({ spans: [COMPLETED_SPAN] }));

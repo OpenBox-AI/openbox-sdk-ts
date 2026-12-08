@@ -685,37 +685,81 @@ export class OpenBoxClient {
   // ── Evaluate ────────────────────────────────────────────────────────────
 
   /**
-   * POST a governance event; parse the verdict. Under fail_open, network/outage
-   * failures return a `fallbackUsed=true` ALLOW. An auth/signing 401/403 throws
-   * (never fail-opens) — see the class docstring. On v3, a workload-acquisition
-   * failure throws before any request, and a redirect or non-retryable 4xx is
-   * a contract error that throws under every outage policy.
+   * POST a governance event; parse the verdict. Core's error contract:
+   * - refusal (401/402/403 or `refusal: true`) → `GovernanceRefusalError`,
+   *   never retried, `onApiError` not consulted;
+   * - outage (timeout, network error, 5xx) → retried with backoff inside the
+   *   `timeoutSeconds` budget, then `onApiError`;
+   * - other 4xx → not retried; v1/v2 follow `onApiError`, v3 throws a
+   *   contract error (408/429 follow `onApiError` on every version).
+   * Every fail-open is logged at ERROR. On v3, a workload-acquisition failure
+   * throws before any request and a redirect is refused (thrown).
    */
   async evaluate(payload: JsonValue): Promise<EvaluationResult> {
-    const prepared = await this.prepared("evaluate", payload);
-    let response: Response;
-    try {
-      response = await runAsInternal(() =>
-        this.fetchImpl(prepared.url, {
-          method: "POST",
-          headers: prepared.headers,
-          body: prepared.body,
-          signal: AbortSignal.timeout(this.timeoutMs),
-          ...redirectPolicy(prepared)
-        })
+    // One key for every attempt: Core replays the original verdict for a
+    // repeated Idempotency-Key, so a retry after a lost response does not
+    // record the event twice.
+    const idempotencyKey = globalThis.crypto.randomUUID();
+    const deadline = performance.now() + this.timeoutMs;
+    for (let attempt = 1; ; attempt += 1) {
+      // Re-prepared per attempt: a fresh signature/nonce (a replayed nonce is
+      // rejected), same body bytes.
+      const prepared = await this.prepared("evaluate", payload);
+      prepared.headers[IDEMPOTENCY_KEY_HEADER] = idempotencyKey;
+      // ponytail: the budget is split evenly over the attempts left, so a Core
+      // slower than timeoutSeconds/3 now times out per attempt; raise
+      // timeoutSeconds, or make the attempt count configurable, if that bites.
+      // AbortSignal.timeout takes an integer.
+      const attemptTimeoutMs = Math.max(
+        1,
+        Math.floor((deadline - performance.now()) / (EVALUATE_MAX_ATTEMPTS - attempt + 1))
       );
-    } catch (e) {
-      return this.networkFailure(`Governance API unreachable: ${errorMessage(e)}`, payload);
+      let response: Response | null = null;
+      let outage = "";
+      try {
+        response = await runAsInternal(() =>
+          this.fetchImpl(prepared.url, {
+            method: "POST",
+            headers: prepared.headers,
+            body: prepared.body,
+            signal: AbortSignal.timeout(attemptTimeoutMs),
+            ...redirectPolicy(prepared)
+          })
+        );
+      } catch (e) {
+        outage = `${errorName(e)}: ${errorMessage(e)}`;
+      }
+      if (response !== null) {
+        const body = await readErrorBody(response);
+        const refusal = refusalFromBody(response.status, body);
+        if (refusal) return this.refuse("evaluate", response, prepared, refusal);
+        if (response.status < 500) return this.evaluateResponse(response, prepared, payload, body);
+        outage = httpDetail(response.status, body);
+      }
+      const backoffMs = EVALUATE_RETRY_BASE_MS * 2 ** (attempt - 1);
+      if (attempt >= EVALUATE_MAX_ATTEMPTS || deadline - performance.now() <= backoffMs) {
+        return this.networkFailure(`Governance API unavailable after ${attempt} attempt(s): ${outage}`, payload);
+      }
+      this.logger.warn(`Governance API unavailable (${outage}); retry ${attempt + 1}/${EVALUATE_MAX_ATTEMPTS} in ${backoffMs}ms`);
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
     }
+  }
 
-    const refusal = await readRefusal(response);
-    if (refusal) return this.refuse("evaluate", response, prepared, refusal);
+  /** A non-refusal, non-5xx evaluate answer: a verdict, or a request error (no retry, `onApiError`). */
+  private async evaluateResponse(
+    response: Response,
+    prepared: PreparedRequest,
+    payload: JsonValue,
+    errorBody: unknown
+  ): Promise<EvaluationResult> {
     this.consecutiveAuthFailures = 0;
+    // v3 keeps its stricter rule: a redirect or a non-retryable 4xx is a
+    // contract error that throws under every outage policy (never a fallback ALLOW).
     if (prepared.contractVersion === 3 && isV3ContractError(response)) {
       throw await this.v3ContractError("evaluate", response);
     }
     if (response.status >= 400) {
-      return this.networkFailure(`Governance API error: HTTP ${response.status}`, payload);
+      return this.networkFailure(`Governance API request error: ${httpDetail(response.status, errorBody)}`, payload);
     }
     let data: unknown;
     try {
@@ -733,17 +777,23 @@ export class OpenBoxClient {
   }
 
   /**
-   * Apply the onApiError policy to a NETWORK/outage failure. `fail_closed` blocks
-   * everything; `fail_closed_destructive` blocks only when the payload carries a
-   * destructive span (db/file write, non-idempotent HTTP) — reads/idempotent ops
-   * and lifecycle events (no spans) fail open; `fail_open` always fails open.
+   * Apply the onApiError policy to an outage or request error. `fail_closed`
+   * blocks everything; `fail_closed_destructive` blocks only when the payload
+   * carries a destructive span (db/file write, non-idempotent HTTP) — reads/
+   * idempotent ops and lifecycle events (no spans) fail open; `fail_open`
+   * always fails open. A fail-open is never silent: it logs at ERROR.
    */
   private networkFailure(reason: string, payload: JsonValue): EvaluationResult {
-    this.logger.warn(reason);
     const failClosed =
       this.onApiError === "fail_closed" ||
       (this.onApiError === "fail_closed_destructive" && payloadHasDestructiveSpan(payload));
-    if (failClosed) throw new GovernanceAPIError(reason);
+    if (failClosed) {
+      this.logger.warn(reason);
+      throw new GovernanceAPIError(reason);
+    }
+    this.logger.error(
+      `OpenBox governance unavailable — action allowed without policy evaluation (${this.onApiError}): ${reason}`
+    );
     return EvaluationResult.fallbackAllow(reason);
   }
 
@@ -891,7 +941,7 @@ export class OpenBoxClient {
     // mirrors evaluate()'s 401/403 handling exactly (previously only evaluate
     // had this fix; approval polling treated EVERY non-200, including
     // 401/403, as a retryable "still pending" failure).
-    const refusal = await readRefusal(response);
+    const refusal = refusalFromBody(response.status, await readErrorBody(response));
     if (refusal) return this.refuse("approval", response, prepared, refusal);
     if (prepared.contractVersion === 3 && isV3ContractError(response)) {
       throw await this.v3ContractError("approval", response);
@@ -1142,6 +1192,10 @@ export class OpenBoxClient {
   }
 }
 
+function errorName(e: unknown): string {
+  return e instanceof Error ? e.name : typeof e;
+}
+
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
@@ -1155,6 +1209,13 @@ interface Refusal {
 }
 
 const REFUSAL_STATUSES = new Set([401, 402, 403]);
+
+/** Core's evaluate idempotency header (a repeated key replays the original verdict). */
+export const IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
+// Outage retries for evaluate: at most this many attempts, all inside the
+// client's timeoutSeconds budget, with exponential backoff between them.
+const EVALUATE_MAX_ATTEMPTS = 3;
+const EVALUATE_RETRY_BASE_MS = 200;
 
 function stringField(body: unknown, key: string): string | null {
   if (typeof body !== "object" || body === null) return null;
@@ -1181,19 +1242,24 @@ function refusalFromBody(status: number, body: unknown): Refusal | null {
 }
 
 /**
- * Read a non-200 response for a refusal without consuming it (a clone is
- * read), so the auth/contract-error paths can still read the body.
+ * The parsed error body of a non-200 response (null for a 200, a missing or a
+ * non-JSON body), read from a clone so the auth/contract-error paths can still
+ * read the response itself.
  */
-async function readRefusal(response: Response): Promise<Refusal | null> {
+async function readErrorBody(response: Response): Promise<unknown> {
   if (response.status === 200) return null;
   const text = await safeText(response.clone());
-  let body: unknown = null;
   try {
-    body = text ? JSON.parse(text) : null;
+    return text ? (JSON.parse(text) as unknown) : null;
   } catch {
-    body = null;
+    return null;
   }
-  return refusalFromBody(response.status, body);
+}
+
+/** `HTTP <status>` plus Core's `message`, for logs and fallback reasons. */
+function httpDetail(status: number, body: unknown): string {
+  const message = stringField(body, "message");
+  return message ? `HTTP ${status} ${message}` : `HTTP ${status}`;
 }
 
 async function safeText(response: Response): Promise<string | null> {

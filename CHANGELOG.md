@@ -34,6 +34,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   loud log and the v3 token invalidation are unchanged). A 402 under `fail_open` used
   to fail open on v1/v2.
 
+- Evaluate outages are retried (PROD-293): a timeout, network error or `5xx` (with no
+  `refusal: true`) is retried up to 3 attempts with exponential backoff (200 ms, 400 ms),
+  all inside the existing `timeoutSeconds` budget (split evenly over the attempts
+  left), then `onApiError` applies. Every attempt carries the same `Idempotency-Key`
+  header, so Core replays the first verdict instead of recording the event twice.
+- Any other `4xx` on evaluate with no `refusal: true` is not retried. v1/v2 follow
+  `onApiError` as before; v3 keeps throwing a contract error (unchanged).
+- Every fail-open is logged at ERROR: "OpenBox governance unavailable — action allowed
+  without policy evaluation (<policy>): <status or error class> <Core message>".
+
 ## [2.1.0] - 2026-10-01
 
 ### Fixed

@@ -191,6 +191,14 @@ and sends every request to `/api/v3/*` with `Authorization: Bearer <API key>` pl
   follows, so the workload token never reaches another host — is a contract error
   that throws; network
   failures and `5xx`/`408`/`429` after successful authentication keep `onApiError`.
+- **Core's error contract (every version).** A refusal — `401`/`402`/`403`, or any
+  body with `refusal: true` — throws `GovernanceRefusalError` (Core's `message`,
+  `refusal_reason`, status, `upgrade_url`), never retried, whatever `onApiError`
+  says. An outage — timeout, network error, `5xx` — on evaluate is retried (at most
+  3 attempts, exponential backoff, all inside `timeoutSeconds`, one `Idempotency-Key`
+  for all attempts) and then follows `onApiError`. Any other `4xx` is not retried: on
+  v1/v2 it follows `onApiError`; on v3 it stays a contract error that throws (above).
+  Every fail-open is logged at ERROR.
 - **Renewal.** Tokens are cached per client for at most 300 s and renewed 30 s before
   that; each renewal re-fetches bootstrap, so a new activation is picked up without a
   restart. A refresh-due token is never used, even when renewal fails. Concurrent
