@@ -195,8 +195,9 @@ and sends every request to `/api/v3/*` with `Authorization: Bearer <API key>` pl
   body with `refusal: true` — throws `GovernanceRefusalError` (Core's `message`,
   `refusal_reason`, status, `upgrade_url`), never retried, whatever `onApiError`
   says. An outage — timeout, network error, `5xx` — on evaluate is retried (at most
-  3 attempts, exponential backoff, all inside `timeoutSeconds`, one `Idempotency-Key`
-  for all attempts) and then follows `onApiError`. Any other `4xx` is not retried: on
+  3 attempts, exponential backoff, one `Idempotency-Key` for all attempts; the first
+  attempt gets the whole `timeoutSeconds`, retries only the budget it left) and then
+  follows `onApiError`. Any other `4xx` is not retried: on
   v1/v2 it follows `onApiError`; on v3 it stays a contract error that throws (above).
   Every fail-open is logged at ERROR.
 - **Renewal.** Tokens are cached per client for at most 300 s and renewed 30 s before

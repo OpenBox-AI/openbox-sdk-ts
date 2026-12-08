@@ -252,7 +252,31 @@ describe("outages retry inside the timeout budget; request errors do not; every 
       }, errors };
   }
 
-  it("a timeout is retried, then fail_open allows and logs an ERROR naming the timeout", async () => {
+  it("a slow Core that answers within timeoutSeconds succeeds on the first attempt", async () => {
+    let calls = 0;
+    // Answers after 600 ms unless the request's own timeout aborts it first.
+    const slow = ((_url: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        calls += 1;
+        const timer = setTimeout(() => resolve(jsonResponse({ verdict: "block", reason: "slow but in time" })), 600);
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            reject(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+          },
+          { once: true }
+        );
+      })) as typeof fetch;
+    const { logger, errors } = recording();
+    const result = await client(slow, { onApiError: "fail_open", timeoutSeconds: 1, logger }).evaluate({});
+    expect(result.verdict).toBe(Verdict.BLOCK);
+    expect(result.fallbackUsed).toBe(false);
+    expect(calls).toBe(1);
+    expect(errors).toHaveLength(0);
+  });
+
+  it("a first attempt that times out uses the whole budget: no retry, fail_open allows and logs an ERROR", async () => {
     let calls = 0;
     const hang = ((_url: string | URL | Request, init?: RequestInit) =>
       new Promise<Response>((_resolve, reject) => {
@@ -261,17 +285,30 @@ describe("outages retry inside the timeout budget; request errors do not; every 
         init?.signal?.addEventListener("abort", timedOut, { once: true });
       })) as typeof fetch;
     const { logger, errors } = recording();
-    const c = client(hang, { onApiError: "fail_open", timeoutSeconds: 1.2, logger });
+    const c = client(hang, { onApiError: "fail_open", timeoutSeconds: 0.5, logger });
 
     const started = performance.now();
     const result = await c.evaluate({});
-    expect(performance.now() - started).toBeLessThan(1600); // stays inside the budget
-    expect(calls).toBe(2);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(450); // the first attempt had the full timeout
+    expect(performance.now() - started).toBeLessThan(900); // and nothing was spent past it
+    expect(calls).toBe(1);
     expect(result.fallbackUsed).toBe(true);
     expect(result.verdict).toBe(Verdict.ALLOW);
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("action allowed without policy evaluation (fail_open)");
     expect(errors[0]).toContain("TimeoutError");
+  });
+
+  it("a fast failure (connection reset) is retried with the budget it left", async () => {
+    let calls = 0;
+    const flaky = (async () => {
+      calls += 1;
+      if (calls === 1) throw new TypeError("fetch failed: ECONNRESET");
+      return jsonResponse({ verdict: "allow" });
+    }) as typeof fetch;
+    const result = await client(flaky, { onApiError: "fail_open" }).evaluate({});
+    expect(result.fallbackUsed).toBe(false);
+    expect(calls).toBe(2);
   });
 
   it("a 5xx is retried with the same Idempotency-Key and recovers on the next answer", async () => {

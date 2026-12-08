@@ -688,8 +688,10 @@ export class OpenBoxClient {
    * POST a governance event; parse the verdict. Core's error contract:
    * - refusal (401/402/403 or `refusal: true`) → `GovernanceRefusalError`,
    *   never retried, `onApiError` not consulted;
-   * - outage (timeout, network error, 5xx) → retried with backoff inside the
-   *   `timeoutSeconds` budget, then `onApiError`;
+   * - outage (timeout, network error, 5xx) → retried with backoff, then
+   *   `onApiError`. The first attempt gets the whole `timeoutSeconds`; retries
+   *   only use the budget a fast failure left (a timed-out first attempt
+   *   leaves none);
    * - other 4xx → not retried; v1/v2 follow `onApiError`, v3 throws a
    *   contract error (408/429 follow `onApiError` on every version).
    * Every fail-open is logged at ERROR. On v3, a workload-acquisition failure
@@ -706,14 +708,10 @@ export class OpenBoxClient {
       // rejected), same body bytes.
       const prepared = await this.prepared("evaluate", payload);
       prepared.headers[IDEMPOTENCY_KEY_HEADER] = idempotencyKey;
-      // ponytail: the budget is split evenly over the attempts left, so a Core
-      // slower than timeoutSeconds/3 now times out per attempt; raise
-      // timeoutSeconds, or make the attempt count configurable, if that bites.
+      // The first attempt gets the whole timeout (a slow Core that answers in
+      // time must not fail open); a retry only uses what a fast failure left.
       // AbortSignal.timeout takes an integer.
-      const attemptTimeoutMs = Math.max(
-        1,
-        Math.floor((deadline - performance.now()) / (EVALUATE_MAX_ATTEMPTS - attempt + 1))
-      );
+      const attemptTimeoutMs = Math.max(1, Math.floor(deadline - performance.now()));
       let response: Response | null = null;
       let outage = "";
       try {

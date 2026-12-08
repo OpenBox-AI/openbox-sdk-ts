@@ -36,8 +36,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Evaluate outages are retried (PROD-293): a timeout, network error or `5xx` (with no
   `refusal: true`) is retried up to 3 attempts with exponential backoff (200 ms, 400 ms),
-  all inside the existing `timeoutSeconds` budget (split evenly over the attempts
-  left), then `onApiError` applies. Every attempt carries the same `Idempotency-Key`
+  inside the existing `timeoutSeconds` budget, then `onApiError` applies. The first
+  attempt gets the whole timeout, as before; retries only use the budget a fast
+  failure (reset, refused, `5xx`) left, so a first attempt that times out is not
+  retried. Every attempt carries the same `Idempotency-Key`
   header, so Core replays the first verdict instead of recording the event twice.
 - Any other `4xx` on evaluate with no `refusal: true` is not retried. v1/v2 follow
   `onApiError` as before; v3 keeps throwing a contract error (unchanged).
