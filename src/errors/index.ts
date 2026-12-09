@@ -96,7 +96,8 @@ export function mapSigningError(
   reasonCode: string | null | undefined,
   fallback = ""
 ): OpenBoxSigningError {
-  if (reasonCode && reasonCode in SIGNING_REASON_MESSAGES) {
+  // Own keys only: a Core code like "constructor" must not resolve to an Object.prototype member.
+  if (reasonCode && Object.hasOwn(SIGNING_REASON_MESSAGES, reasonCode)) {
     return new OpenBoxSigningError(SIGNING_REASON_MESSAGES[reasonCode]!, reasonCode);
   }
   const msg =
@@ -126,21 +127,45 @@ export class GovernanceBlockedError extends OpenBoxError {
 }
 
 /**
- * Raised when OpenBox Core deliberately refuses a governance request: HTTP 401,
- * 402 or 403, or any error body with `refusal: true` (Core's refusal contract —
- * e.g. `AUTH_REJECTED`, `EVALUATION_CAP_REACHED`, `LICENSE_INVALID`). A refusal
- * is not an outage: it always blocks, is never retried, and `onApiError` does
- * not apply. The verdict is HALT because the same request is refused again
- * until something outside the SDK changes (a key, a plan, a licence).
+ * Core's refusal contract (HTTP 401, 402 or 403, or any body with
+ * `refusal: true` — e.g. `AUTH_REJECTED`, `EVALUATION_CAP_REACHED`,
+ * `LICENSE_INVALID`). A refusal is not an outage: it always blocks, is never
+ * retried, and `onApiError` does not apply. These fields ride on the error it
+ * throws:
+ * - 401/403: the auth/API error class the SDK always threw for them
+ *   (`GovernanceAPIError`, `OpenBoxSigningError`, `OpenBoxAssertionError`,
+ *   `OpenBoxWorkloadAuthError`), so callers that fail closed by class keep
+ *   working;
+ * - 402, or `refusal: true` on any other status: `GovernanceRefusalError`.
+ */
+export interface CoreRefusalDetails {
+  readonly httpStatus: number;
+  readonly refusalReason: string | null;
+  /** Core's `upgrade_url`, only when it is an http(s) URL. */
+  readonly upgradeUrl: string | null;
+  /** Core's `message` (at most 500 characters), or `HTTP <status>` when the body had none. */
+  readonly coreMessage: string;
+}
+
+/** True for an error thrown on a Core refusal (either form above). */
+export function isCoreRefusal(error: unknown): error is OpenBoxError & CoreRefusalDetails {
+  return error instanceof OpenBoxError && "refusalReason" in error && "coreMessage" in error;
+}
+
+/**
+ * Raised when OpenBox Core refuses a governance request with HTTP 402, or with
+ * `refusal: true` on a status other than 401/403 (see `CoreRefusalDetails`).
+ * The verdict is HALT because the same request is refused again until
+ * something outside the SDK changes (a plan, a licence).
  *
  * `reason` carries Core's `message`; `url` (= `upgradeUrl`) carries Core's
- * `upgrade_url` when present. For 401/403 the SDK's specific auth/signing error
- * is kept as `cause`.
+ * `upgrade_url` when present.
  */
-export class GovernanceRefusalError extends GovernanceBlockedError {
+export class GovernanceRefusalError extends GovernanceBlockedError implements CoreRefusalDetails {
   readonly httpStatus: number;
   readonly refusalReason: string | null;
   readonly upgradeUrl: string | null;
+  readonly coreMessage: string;
 
   constructor(
     message: string,
@@ -163,6 +188,7 @@ export class GovernanceRefusalError extends GovernanceBlockedError {
     this.httpStatus = options.httpStatus;
     this.refusalReason = refusalReason;
     this.upgradeUrl = upgradeUrl;
+    this.coreMessage = message;
     if (options.cause !== undefined) this.cause = options.cause;
   }
 }
@@ -205,7 +231,7 @@ export class ApprovalTimeoutError extends OpenBoxError {
 
   constructor(maxWaitMs: number | null = null) {
     super(
-      maxWaitMs
+      maxWaitMs !== null
         ? `Approval wait timed out after ${maxWaitMs}ms (the client-side wait limit): the approval ` +
             "is still pending on the OpenBox platform, not approved, rejected or expired. Failing " +
             "closed — the operation did not run."

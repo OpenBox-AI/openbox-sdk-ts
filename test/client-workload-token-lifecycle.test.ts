@@ -76,6 +76,45 @@ describe("single-flight acquisition", () => {
   });
 });
 
+describe("a renewal that cannot get a token blocks under fail_open (a credential failure, not an outage)", () => {
+  const RENEWAL_FAILURES: Array<[string, (endpoints: WorkloadFakeEndpoints) => void]> = [
+    [
+      "slower than the timeout",
+      (endpoints) => {
+        const mintToken = endpoints.token;
+        endpoints.token = async (call) => {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          return mintToken(call);
+        };
+      }
+    ],
+    ["refused by Keycloak", (endpoints) => (endpoints.token = () => jsonResponse(401, { error: "invalid_client" }))],
+    ["a Keycloak outage", (endpoints) => (endpoints.token = () => jsonResponse(503, {}))],
+    ["a malformed token body", (endpoints) => (endpoints.token = () => jsonResponse(200, { token_type: "Bearer" }))],
+    ["a bootstrap outage", (endpoints) => (endpoints.bootstrap = () => jsonResponse(503, {}))]
+  ];
+
+  it.each(RENEWAL_FAILURES)("%s", async (_name, breakRenewal) => {
+    const clock = controlledClock();
+    const endpoints = new WorkloadFakeEndpoints();
+    const logger = recordingLogger();
+    const client = workloadClient(endpoints, { timeoutSeconds: 1, onApiError: "fail_open", logger });
+    await client.evaluate(PAYLOAD);
+
+    clock.advance(270_000); // refresh-due
+    breakRenewal(endpoints);
+    const outcome = await client.evaluate(PAYLOAD).then(
+      (result) => ({ allowed: result }),
+      (error: unknown) => ({ error })
+    );
+
+    expect(outcome).not.toHaveProperty("allowed");
+    expect((outcome as { error: unknown }).error).toBeInstanceOf(OpenBoxWorkloadAuthError);
+    expect(endpoints.callsTo(EVALUATE_PATH_V3)).toHaveLength(1); // the stale token was never sent
+    expect(logger.all()).not.toContain("action allowed without policy evaluation");
+  });
+});
+
 describe("agent isolation", () => {
   it("never shares token, metadata, in-flight acquisition, errors, or source between clients", async () => {
     const endpointsA = new WorkloadFakeEndpoints();
@@ -202,8 +241,13 @@ describe("authority refresh", () => {
 
     // Core rejects the old token after an activation change.
     endpoints.evaluate = () => jsonResponse(401, { code: 401, message: "invalid token or agent identity" });
-    const refused = await client.evaluate(PAYLOAD).catch((e: unknown) => e);
-    expect(refused).toMatchObject({ httpStatus: 401, cause: { stage: "runtime", httpStatus: 401 } });
+    // The class and fields callers read are unchanged; Core's refusal fields ride along.
+    await expect(client.evaluate(PAYLOAD)).rejects.toMatchObject({
+      stage: "runtime",
+      httpStatus: 401,
+      coreMessage: "invalid token or agent identity",
+      refusalReason: null
+    });
     expect(client.workloadIdentityMetadata()).toBeNull();
     expect(endpoints.callsTo(EVALUATE_PATH_V3)).toHaveLength(2); // rejected op not replayed
 
@@ -328,7 +372,7 @@ describe("races never restore obsolete or closed state", () => {
 
     await client.refreshWorkloadIdentity(); // publishes access-token-2
     slowRejection.resolve(jsonResponse(401, {}));
-    await expect(stale).rejects.toMatchObject({ cause: { stage: "runtime" } });
+    await expect(stale).rejects.toMatchObject({ stage: "runtime" });
 
     endpoints.evaluate = () => jsonResponse(200, { verdict: "allow" });
     await client.evaluate(PAYLOAD);

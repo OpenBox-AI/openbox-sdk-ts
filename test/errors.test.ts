@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { mapAssertionError } from "../src/errors/assertion.js";
 import { Verdict } from "../src/contracts/results.js";
 import {
   ApprovalTimeoutError,
@@ -50,11 +51,20 @@ describe("mapSigningError", () => {
   });
 });
 
+describe("reason-code mapping reads own keys only", () => {
+  it.each(["constructor", "__proto__", "toString", "hasOwnProperty"])("%s maps to the generic message", (code) => {
+    expect(mapSigningError(code).message).toBe(`Signed request rejected by OpenBox Core (${code}).`);
+    expect(mapAssertionError(code).message).toBe(`Okta agent assertion rejected by OpenBox Core (${code}).`);
+  });
+});
+
 describe("error messages", () => {
   it("ApprovalTimeoutError includes the budget when known", () => {
     expect(new ApprovalTimeoutError(5000).message).toContain("5000");
     expect(new ApprovalTimeoutError(5000).message).toContain("still pending on the OpenBox platform");
     expect(new ApprovalTimeoutError().message).toContain("timed out");
+    // A 0 ms limit is a client limit, not "repeated poll failures".
+    expect(new ApprovalTimeoutError(0).message).toContain("after 0ms (the client-side wait limit)");
   });
 
   it("GuardrailsValidationError joins reasons", () => {

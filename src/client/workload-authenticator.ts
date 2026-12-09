@@ -145,12 +145,17 @@ export class WorkloadAuthenticator {
     this.#lastMetadata = null;
   }
 
-  /** One acquisition; `signal` aborts when it is superseded (explicit refresh) or the client closes. */
+  /**
+   * One acquisition; `signal` aborts when it is superseded (explicit refresh)
+   * or the client closes. Bootstrap and token exchange share ONE timeout, so an
+   * acquisition never takes longer than `timeoutMs`; running out of it is a
+   * workload-authentication failure that blocks, never an outage.
+   */
   async #acquire(signal: AbortSignal): Promise<WorkloadAuthState> {
     const transport: AuthenticationTransport = {
       fetchImpl: this.#options.fetchImpl,
       timeoutMs: this.#options.timeoutMs,
-      closeSignal: signal
+      closeSignal: AbortSignal.any([signal, AbortSignal.timeout(this.#options.timeoutMs)])
     };
     const metadata = await this.#fetchBootstrap(transport);
     const signer = this.#signer;

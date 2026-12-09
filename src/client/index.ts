@@ -29,6 +29,7 @@ import type { JsonValue } from "../contracts/results.js";
 import {
   GovernanceAPIError,
   GovernanceRefusalError,
+  type CoreRefusalDetails,
   OpenBoxAuthError,
   OpenBoxConfigError,
   OpenBoxNetworkError,
@@ -686,33 +687,44 @@ export class OpenBoxClient {
 
   /**
    * POST a governance event; parse the verdict. Core's error contract:
-   * - refusal (401/402/403 or `refusal: true`) → `GovernanceRefusalError`,
-   *   never retried, `onApiError` not consulted;
+   * - refusal (401/402/403 or `refusal: true`) → always throws, never retried,
+   *   `onApiError` not consulted. A 401/403 throws the auth/API error class it
+   *   always did, carrying `CoreRefusalDetails`; anything else throws
+   *   `GovernanceRefusalError`;
    * - outage (timeout, network error, 5xx) → retried with backoff, then
-   *   `onApiError`. The first attempt gets the whole `timeoutSeconds`; retries
-   *   only use the budget a fast failure left (a timed-out first attempt
-   *   leaves none);
+   *   `onApiError`. The first request always gets the whole `timeoutSeconds`;
+   *   retries only use what is left of `timeoutSeconds` counted from the call's
+   *   start, identity setup included (a timed-out first attempt leaves none);
+   * - identity setup (v2 bootstrap, v3 bootstrap + token exchange, bounded by
+   *   one `timeoutSeconds`) that fails, times out or is refused → throws, under
+   *   every policy: a credential failure, never an outage to fail open on;
    * - other 4xx → not retried; v1/v2 follow `onApiError`, v3 throws a
-   *   contract error (408/429 follow `onApiError` on every version).
+   *   contract error (408/429 follow `onApiError` on every version);
+   * - a 200 that is JSON but not a verdict (`{}`, `null`, `[]`, an unknown
+   *   verdict name) → a contract violation: throws under every policy.
    * Every fail-open is logged at ERROR. On v3, a workload-acquisition failure
    * throws before any request and a redirect is refused (thrown).
    */
   async evaluate(payload: JsonValue): Promise<EvaluationResult> {
-    // One key for every attempt: Core replays the original verdict for a
-    // repeated Idempotency-Key, so a retry after a lost response does not
-    // record the event twice.
+    // One key for every attempt: once attempt 1 has completed, Core replays its
+    // verdict for the same key instead of evaluating again. A retry sent while
+    // attempt 1 is still running on Core is NOT deduplicated.
     const idempotencyKey = globalThis.crypto.randomUUID();
+    // The retry budget counts from the call's start, identity setup included.
     const deadline = performance.now() + this.timeoutMs;
     for (let attempt = 1; ; attempt += 1) {
       // Re-prepared per attempt: a fresh signature/nonce (a replayed nonce is
-      // rejected), same body bytes.
+      // rejected), same body bytes. A credential failure here throws.
       const prepared = await this.prepared("evaluate", payload);
       prepared.headers[IDEMPOTENCY_KEY_HEADER] = idempotencyKey;
-      // The first attempt gets the whole timeout (a slow Core that answers in
-      // time must not fail open); a retry only uses what a fast failure left.
-      // AbortSignal.timeout takes an integer.
-      const attemptTimeoutMs = Math.max(1, Math.floor(deadline - performance.now()));
+      // The first request gets the whole timeout whatever identity setup took
+      // (a slow token must not starve it into a fail-open); a retry only gets
+      // what is left of the budget. AbortSignal.timeout takes an integer.
+      const attemptTimeoutMs =
+        attempt === 1 ? this.timeoutMs : Math.max(1, Math.floor(deadline - performance.now()));
       let response: Response | null = null;
+      // Outage reasons keep the prefixes wrappers match to retry
+      // ("Governance API unreachable:", "Governance API error: HTTP <status>").
       let outage = "";
       try {
         response = await runAsInternal(() =>
@@ -725,49 +737,65 @@ export class OpenBoxClient {
           })
         );
       } catch (e) {
-        outage = `${errorName(e)}: ${errorMessage(e)}`;
+        outage = `Governance API unreachable: ${errorName(e)}: ${errorMessage(e)}`;
       }
       if (response !== null) {
-        const body = await readErrorBody(response);
+        const text = await safeText(response);
+        const body = parseJsonText(text);
         const refusal = refusalFromBody(response.status, body);
-        if (refusal) return this.refuse("evaluate", response, prepared, refusal);
-        if (response.status < 500) return this.evaluateResponse(response, prepared, payload, body);
-        outage = httpDetail(response.status, body);
+        if (refusal) return this.refuse("evaluate", response, prepared, refusal, text);
+        if (response.status < 500) return this.evaluateResponse(response, prepared, payload, text, body);
+        outage = `Governance API error: ${httpDetail(response.status, body)}`;
       }
       const backoffMs = EVALUATE_RETRY_BASE_MS * 2 ** (attempt - 1);
       if (attempt >= EVALUATE_MAX_ATTEMPTS || deadline - performance.now() <= backoffMs) {
-        return this.networkFailure(`Governance API unavailable after ${attempt} attempt(s): ${outage}`, payload);
+        return this.networkFailure(attempt > 1 ? `${outage} (after ${attempt} attempts)` : outage, payload);
       }
-      this.logger.warn(`Governance API unavailable (${outage}); retry ${attempt + 1}/${EVALUATE_MAX_ATTEMPTS} in ${backoffMs}ms`);
+      this.logger.warn(`${outage}; retry ${attempt + 1}/${EVALUATE_MAX_ATTEMPTS} in ${backoffMs}ms`);
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
     }
   }
 
-  /** A non-refusal, non-5xx evaluate answer: a verdict, or a request error (no retry, `onApiError`). */
-  private async evaluateResponse(
+  /**
+   * A non-refusal, non-5xx evaluate answer: a verdict, a request error (no
+   * retry, `onApiError`), or a 200 that is not a verdict (contract violation).
+   * `body` is the parsed `text`, `undefined` when absent or not JSON.
+   */
+  private evaluateResponse(
     response: Response,
     prepared: PreparedRequest,
     payload: JsonValue,
-    errorBody: unknown
-  ): Promise<EvaluationResult> {
+    text: string | null,
+    body: unknown
+  ): EvaluationResult {
     this.consecutiveAuthFailures = 0;
     // v3 keeps its stricter rule: a redirect or a non-retryable 4xx is a
     // contract error that throws under every outage policy (never a fallback ALLOW).
     if (prepared.contractVersion === 3 && isV3ContractError(response)) {
-      throw await this.v3ContractError("evaluate", response);
+      throw this.v3ContractError("evaluate", response, text);
     }
     if (response.status >= 400) {
-      return this.networkFailure(`Governance API request error: ${httpDetail(response.status, errorBody)}`, payload);
+      return this.networkFailure(`Governance API error: ${httpDetail(response.status, body)}`, payload);
     }
-    let data: unknown;
-    try {
-      data = await response.json();
-    } catch (e) {
-      return this.networkFailure(`Governance API returned unparseable body: ${errorMessage(e)}`, payload);
+    if (body === undefined) {
+      return this.networkFailure(`Governance API returned unparseable body (HTTP ${response.status})`, payload);
     }
-    const bodyRefusal = refusalFromBody(response.status, data);
-    if (bodyRefusal) return this.refuse("evaluate", response, prepared, bodyRefusal);
-    const result = EvaluationResult.fromDict((data ?? {}) as Dict);
+    if (!isVerdictBody(body)) {
+      // Parsed lenient, this body would be a silent ALLOW. It is not Core's
+      // verdict (a proxy, a followed redirect, a verdict name this SDK does
+      // not know): block whatever onApiError says, never fail open.
+      const shape = coreText(JSON.stringify(body), 200);
+      this.logger.error(
+        `OpenBox evaluate answered HTTP ${response.status} without a known verdict (${shape}); ` +
+          "contract violation, blocking regardless of onApiError."
+      );
+      throw new GovernanceAPIError(
+        `OpenBox Core answered evaluate with HTTP ${response.status} but no known verdict (${shape}). This is ` +
+          "a contract violation, not an outage, so it blocks under every onApiError policy; check that apiUrl " +
+          "points at OpenBox Core and that the SDK and Core versions are compatible."
+      );
+    }
+    const result = EvaluationResult.fromDict(body);
     if (verdictShouldStop(result.verdict)) {
       this.logger.info(`Governance blocked: ${result.reason} (policy: ${result.policyId})`);
     }
@@ -796,72 +824,65 @@ export class OpenBoxClient {
   }
 
   /**
-   * Core's refusal contract: a deliberate refusal always blocks with Core's
-   * `message` + `refusal_reason` + status — never retried, `onApiError` not
-   * consulted. A 401/403 still runs the auth diagnostics (loud log, v3 token
-   * invalidation, signing reason mapping) and keeps that error as `cause`.
+   * Core's refusal contract: a deliberate refusal always blocks — never
+   * retried, `onApiError` not consulted. A 401/403 runs the auth diagnostics
+   * (loud log, v3 token invalidation, signing reason mapping) and throws the
+   * auth/API error class it always threw, with Core's refusal fields attached
+   * (published wrappers fail closed on that class). Anything else throws
+   * `GovernanceRefusalError`.
    */
-  private async refuse(
+  private refuse(
     op: RuntimeOperation,
     response: Response,
     prepared: PreparedRequest,
-    refusal: Refusal
-  ): Promise<never> {
-    let cause: unknown;
+    refusal: CoreRefusalDetails,
+    text: string | null
+  ): never {
     if (response.status === 401 || response.status === 403) {
-      cause = await this.rejectAuthFailure(op, response, prepared).catch((e: unknown) => e);
-    } else {
-      this.logger.error(
-        `OpenBox ${op} refused by Core (HTTP ${refusal.status}` +
-          `${refusal.refusalReason ? ` ${refusal.refusalReason}` : ""}): ${refusal.message}. ` +
-          "Blocking regardless of onApiError; not retried."
-      );
+      throw Object.assign(this.authRejection(op, response, prepared, text), refusal);
     }
-    throw new GovernanceRefusalError(refusal.message, {
-      httpStatus: refusal.status,
-      refusalReason: refusal.refusalReason,
-      upgradeUrl: refusal.upgradeUrl,
-      cause
-    });
+    this.logger.error(
+      `OpenBox ${op} refused by Core (HTTP ${refusal.httpStatus}` +
+        `${refusal.refusalReason ? ` ${refusal.refusalReason}` : ""}): ${refusal.coreMessage}. ` +
+        "Blocking regardless of onApiError; not retried."
+    );
+    throw new GovernanceRefusalError(refusal.coreMessage, refusal);
   }
 
   /**
    * An auth/signing rejection is never an outage. Emit a loud diagnostic and
-   * fail CLOSED (throw) regardless of onApiError, so a signing break cannot
-   * silently become a fleet-wide ALLOW.
+   * return the error to throw, which fails CLOSED regardless of onApiError, so
+   * a signing break cannot silently become a fleet-wide ALLOW.
    *
    * v3: the workload token this request carried is invalidated (never a newer
    * one), the operation is NOT replayed, and the next operation bootstraps
    * again. Core deliberately collapses identity failures into a generic 401, so
    * this does not depend on a specific reason code.
    */
-  private async rejectAuthFailure(
+  private authRejection(
     op: RuntimeOperation,
     response: Response,
-    prepared: PreparedRequest
-  ): Promise<never> {
+    prepared: PreparedRequest,
+    text: string | null
+  ): OpenBoxAuthError | GovernanceAPIError {
     this.consecutiveAuthFailures += 1;
     if (prepared.workloadAuth !== null) {
       this.workload?.invalidate(prepared.workloadAuth);
-      const reasonCode = reasonCodeFrom((await safeText(response)) ?? "", CORE_REASON_KEYS);
+      const reasonCode = reasonCodeFrom(text ?? "", CORE_REASON_KEYS);
       const detail = reasonCode ? `HTTP ${response.status} ${reasonCode}` : `HTTP ${response.status}`;
       this.logger.error(
         `OpenBox ${op} rejected with ${detail} (workload authentication, contract v3). ` +
           `Governance is NOT failing open on an auth rejection (consecutive=${this.consecutiveAuthFailures}); ` +
           "the cached workload token was discarded and the operation was not replayed."
       );
-      throw new OpenBoxWorkloadAuthError(
+      return new OpenBoxWorkloadAuthError(
         `OpenBox Core rejected the workload-authenticated ${op} request (${detail}). The cached workload ` +
           "token was discarded and the next operation bootstraps again. Core does not distinguish an " +
           "expired token from changed authority here — check the agent's active workload identity if this persists.",
         { stage: "runtime", httpStatus: response.status, reasonCode }
       );
     }
-    let reasonCode: string | null = null;
-    if (this.identity !== null || this.isV2) {
-      const text = await safeText(response);
-      reasonCode = extractReasonCode(text);
-    }
+    const reasonCode = this.identity !== null || this.isV2 ? extractReasonCode(text) : null;
     this.logger.error(
       `OpenBox ${op} rejected with HTTP ${response.status} (auth/signing). ` +
         `Governance is NOT failing open on an auth rejection ` +
@@ -871,14 +892,14 @@ export class OpenBoxClient {
     // v1 and v2 reason-code vocabularies are disjoint (Core's Phase 6
     // compatibility refactor kept v1's external codes byte-stable) — select
     // the mapper that matches the method actually in use.
-    if (reasonCode) throw this.isV2 ? mapAssertionError(reasonCode) : mapSigningError(reasonCode);
-    throw new GovernanceAPIError(
+    if (reasonCode) return this.isV2 ? mapAssertionError(reasonCode) : mapSigningError(reasonCode);
+    return new GovernanceAPIError(
       `Governance API auth rejected (HTTP ${response.status}); refusing to fail-open on an auth failure.`
     );
   }
 
   /** A v3 refused redirect or non-retryable 4xx: a contract error, never an outage and never a fallback ALLOW. */
-  private async v3ContractError(op: RuntimeOperation, response: Response): Promise<GovernanceAPIError> {
+  private v3ContractError(op: RuntimeOperation, response: Response, text: string | null): GovernanceAPIError {
     if (isRedirectResponse(response)) {
       return new GovernanceAPIError(
         `The v3 ${op} request was answered with a redirect (HTTP ${response.status}). Redirects are ` +
@@ -886,7 +907,7 @@ export class OpenBoxClient {
           "OpenBox Core directly."
       );
     }
-    const reasonCode = reasonCodeFrom((await safeText(response)) ?? "", CORE_REASON_KEYS);
+    const reasonCode = reasonCodeFrom(text ?? "", CORE_REASON_KEYS);
     const detail = reasonCode ? `HTTP ${response.status} ${reasonCode}` : `HTTP ${response.status}`;
     return new GovernanceAPIError(
       `OpenBox Core rejected the v3 ${op} request (${detail}). ` +
@@ -934,29 +955,24 @@ export class OpenBoxClient {
       this.logger.warn(`Failed to poll approval status: ${errorMessage(e)}`);
       return null;
     }
-    // An auth/signing rejection is never "still pending" — proposal §13.6:
-    // never convert an approval authentication failure into null. This
-    // mirrors evaluate()'s 401/403 handling exactly (previously only evaluate
-    // had this fix; approval polling treated EVERY non-200, including
-    // 401/403, as a retryable "still pending" failure).
-    const refusal = refusalFromBody(response.status, await readErrorBody(response));
-    if (refusal) return this.refuse("approval", response, prepared, refusal);
+    // A refusal (incl. an auth/signing rejection) is never "still pending" —
+    // proposal §13.6: never convert an approval authentication failure into
+    // null. Same contract as evaluate(); the body is read once.
+    const text = await safeText(response);
+    const data = parseJsonText(text);
+    const refusal = refusalFromBody(response.status, data);
+    if (refusal) return this.refuse("approval", response, prepared, refusal, text);
     if (prepared.contractVersion === 3 && isV3ContractError(response)) {
-      throw await this.v3ContractError("approval", response);
+      throw this.v3ContractError("approval", response, text);
     }
     if (response.status !== 200) {
       this.logger.warn(`Failed to get approval status: HTTP ${response.status}`);
       return null;
     }
-    let data: unknown;
-    try {
-      data = await response.json();
-    } catch (e) {
-      this.logger.warn(`Failed to parse approval response: ${errorMessage(e)}`);
+    if (data === undefined) {
+      this.logger.warn("Failed to parse approval response: not JSON");
       return null;
     }
-    const bodyRefusal = refusalFromBody(response.status, data);
-    if (bodyRefusal) return this.refuse("approval", response, prepared, bodyRefusal);
     const dict = (data ?? {}) as Dict;
     checkExpiration(dict);
     return ApprovalResult.fromDict(dict);
@@ -988,7 +1004,9 @@ export class OpenBoxClient {
     }
     if (response.status === 200) return true;
     if (response.status === 401 || response.status === 403) {
-      if (prepared.workloadAuth !== null) return this.rejectAuthFailure("validate", response, prepared);
+      if (prepared.workloadAuth !== null) {
+        throw this.authRejection("validate", response, prepared, await safeText(response));
+      }
       // When signing is enabled, surface Core's machine reason code.
       const reasonCode =
         this.identity !== null || this.isV2 ? extractReasonCode(await safeText(response)) : null;
@@ -996,7 +1014,7 @@ export class OpenBoxClient {
       throw new OpenBoxAuthError("Invalid API key. Check your API key at dashboard.openbox.ai");
     }
     if (prepared.contractVersion === 3 && isV3ContractError(response)) {
-      throw await this.v3ContractError("validate", response);
+      throw this.v3ContractError("validate", response, await safeText(response));
     }
     throw new OpenBoxNetworkError(
       `Cannot reach OpenBox Core at ${this.apiUrl}: HTTP ${response.status}`
@@ -1040,10 +1058,10 @@ export class OpenBoxClient {
       throw new OpenBoxNetworkError(`Cannot reach OpenBox Core at ${this.apiUrl}: ${errorMessage(e)}`);
     }
     if (response.status === 401 || response.status === 403) {
-      return this.rejectAuthFailure("handoff", response, prepared);
+      throw this.authRejection("handoff", response, prepared, await safeText(response));
     }
     if (prepared.contractVersion === 3 && isRedirectResponse(response)) {
-      throw await this.v3ContractError("handoff", response);
+      throw this.v3ContractError("handoff", response, null);
     }
     if (response.status !== 200) {
       throw new GovernanceAPIError(`Handoff request failed: HTTP ${response.status}`);
@@ -1198,14 +1216,6 @@ function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** A deliberate refusal from Core (see `OpenBoxClient.refuse`). */
-interface Refusal {
-  status: number;
-  message: string;
-  refusalReason: string | null;
-  upgradeUrl: string | null;
-}
-
 const REFUSAL_STATUSES = new Set([401, 402, 403]);
 
 /** Core's evaluate idempotency header (a repeated key replays the original verdict). */
@@ -1221,43 +1231,87 @@ function stringField(body: unknown, key: string): string | null {
   return typeof value === "string" && value ? value : null;
 }
 
+const CORE_TEXT_MAX_CHARS = 500;
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]+/g;
+
+/** Text from Core or a proxy, for logs and reasons: control characters flattened, length capped. */
+function coreText(value: string, maxChars = CORE_TEXT_MAX_CHARS): string {
+  const flat = value.replace(CONTROL_CHARACTERS, " ");
+  return flat.length > maxChars ? `${flat.slice(0, maxChars)}…` : flat;
+}
+
+/** Core's `upgrade_url` only when it is a plain http(s) URL, so no other scheme reaches a message or link. */
+function httpUrl(value: string | null): string | null {
+  // Printable ASCII only: no whitespace or control characters to smuggle text after the link.
+  if (value === null || /[^\x21-\x7e]/.test(value)) return null;
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "https:" || protocol === "http:" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Classify a parsed body: a refusal is status 401/402/403 or `refusal: true`
  * (which wins over the status class). Lenient: a missing or non-object body
  * still refuses on the status. Classify on `refusal`/`refusal_reason` only —
  * Core's `reason` means different things in different bodies.
  */
-function refusalFromBody(status: number, body: unknown): Refusal | null {
+function refusalFromBody(status: number, body: unknown): CoreRefusalDetails | null {
   const flagged =
     typeof body === "object" && body !== null && (body as Dict)["refusal"] === true;
   if (!flagged && !REFUSAL_STATUSES.has(status)) return null;
+  const message = stringField(body, "message");
+  const refusalReason = stringField(body, "refusal_reason");
   return {
-    status,
-    message: stringField(body, "message") ?? `HTTP ${status}`,
-    refusalReason: stringField(body, "refusal_reason"),
-    upgradeUrl: stringField(body, "upgrade_url")
+    httpStatus: status,
+    coreMessage: message ? coreText(message) : `HTTP ${status}`,
+    refusalReason: refusalReason ? coreText(refusalReason, 100) : null,
+    upgradeUrl: httpUrl(stringField(body, "upgrade_url"))
   };
 }
 
-/**
- * The parsed error body of a non-200 response (null for a 200, a missing or a
- * non-JSON body), read from a clone so the auth/contract-error paths can still
- * read the response itself.
- */
-async function readErrorBody(response: Response): Promise<unknown> {
-  if (response.status === 200) return null;
-  const text = await safeText(response.clone());
+/** A response body parsed as JSON; `undefined` when absent, unreadable or not JSON. */
+function parseJsonText(text: string | null): unknown {
+  if (!text) return undefined;
   try {
-    return text ? (JSON.parse(text) as unknown) : null;
+    return JSON.parse(text) as unknown;
   } catch {
-    return null;
+    return undefined;
   }
+}
+
+// Every decision name Core sends (v1.1 verdicts + v1.0 actions), normalized the
+// way `verdictFromString` normalizes (lower-case, `-` → `_`, no trimming).
+const KNOWN_DECISIONS = new Set([
+  "allow",
+  "constrain",
+  "require_approval",
+  "request_approval",
+  "block",
+  "halt",
+  "continue",
+  "stop"
+]);
+
+/**
+ * True when `body` is a verdict `EvaluationResult.fromDict` reads as Core meant
+ * it: a JSON object whose decision (a non-blank `verdict`, else `action`) is a
+ * known name. Anything else would parse lenient as ALLOW.
+ */
+function isVerdictBody(body: unknown): body is Dict {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
+  const verdict = (body as Dict)["verdict"];
+  const decision = typeof verdict === "string" && verdict.trim() ? verdict : (body as Dict)["action"];
+  return typeof decision === "string" && KNOWN_DECISIONS.has(decision.toLowerCase().replace(/-/g, "_"));
 }
 
 /** `HTTP <status>` plus Core's `message`, for logs and fallback reasons. */
 function httpDetail(status: number, body: unknown): string {
   const message = stringField(body, "message");
-  return message ? `HTTP ${status} ${message}` : `HTTP ${status}`;
+  return message ? `HTTP ${status} ${coreText(message)}` : `HTTP ${status}`;
 }
 
 async function safeText(response: Response): Promise<string | null> {
