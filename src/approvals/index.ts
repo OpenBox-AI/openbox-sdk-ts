@@ -8,9 +8,12 @@
  * How long it waits: until Core decides (approved / rejected) or the approval
  * expires. The approval's lifetime is Core's — the rule's approval timeout,
  * reported as `approval_expiration_time` on the evaluate verdict and on every
- * poll — so by default the client waits exactly that long. A caller may set a
- * shorter client-side limit (`maxWaitMs`); `fallbackMaxWaitMs` bounds the wait
- * only when Core reported no expiry at all.
+ * poll — so by default the client waits exactly that long. Core sets that
+ * timeout per agent with no upper bound, and a poll may move it later, so
+ * there is NO absolute ceiling unless the caller sets `maxWaitMs`;
+ * `fallbackMaxWaitMs` bounds the wait only when Core reported no expiry at
+ * all. A caller cancels one wait with the `signal` argument of
+ * `waitForDecision` (or every wait with the `abortSignal` option).
  *
  * Terminal semantics:
  * - allow-shaped        → return the ApprovalResult (approved)
@@ -31,7 +34,8 @@ export interface ApprovalPollerOptions {
   /**
    * Caller-set client-side wait limit. When reached while Core still reports
    * the approval pending, the wait throws `ApprovalTimeoutError` (fail closed).
-   * `null`/unset = no caller limit: wait for Core's decision or expiry.
+   * `null`/unset = no caller limit: wait for Core's decision or expiry, which
+   * has no upper bound — this is the only absolute ceiling.
    */
   maxWaitMs?: number | null;
   /**
@@ -44,13 +48,13 @@ export interface ApprovalPollerOptions {
   maxIntervalMs?: number;
   maxConsecutiveFailures?: number;
   /**
-   * Abort an in-flight wait (e.g., controller shutdown). Constructor option
-   * only, not a `waitForDecision` param — the stock `CoreAdapter` (which calls
-   * `waitForDecision(wf, run, act)`) stays unchanged. Checked at the top of
-   * each poll loop iteration and threaded into both `sleep` (interrupts a
-   * parked wait instead of waiting it out) and `client.pollApproval` (aborts
-   * the in-flight fetch). Fails SAFE on abort — throws `ApprovalRejectedError`,
-   * never treats the abort as a transient poll failure to retry.
+   * Abort every in-flight wait (e.g., controller shutdown). One wait is
+   * cancelled with `waitForDecision`'s `signal` argument instead; either one
+   * aborts. Checked at the top of each poll loop iteration and threaded into
+   * both `sleep` (interrupts a parked wait instead of waiting it out) and
+   * `client.pollApproval` (aborts the in-flight fetch). Fails SAFE on abort —
+   * throws `ApprovalRejectedError`, never treats the abort as a transient poll
+   * failure to retry.
    */
   abortSignal?: AbortSignal;
 }
@@ -119,42 +123,43 @@ export class ApprovalPoller {
 
   /** Fail-safe rejection distinct from the poll-error→null→retry path — the operation must not run. */
   private static abortRejection(): ApprovalRejectedError {
-    return new ApprovalRejectedError("approval wait aborted (shutdown) — failing safe");
-  }
-
-  /** Throw the fail-safe abort rejection if `abortSignal` has already fired. */
-  private throwIfAborted(): void {
-    if (this.abortSignal?.aborted) throw ApprovalPoller.abortRejection();
+    return new ApprovalRejectedError(
+      "approval wait aborted (shutdown or cancelled) — failing safe, the operation did not run"
+    );
   }
 
   /** Convert an abort-caused rejection to the fail-safe error; rethrow anything else unchanged. */
-  private rejectIfAborted(error: unknown): never {
-    if (this.abortSignal?.aborted) throw ApprovalPoller.abortRejection();
+  private static rejectIfAborted(error: unknown, abortSignal: AbortSignal | undefined): never {
+    if (abortSignal?.aborted) throw ApprovalPoller.abortRejection();
     throw error;
   }
 
   /**
    * Block until the approval is decided or expired, or a client-side limit
    * runs out. `expiresAt` is the evaluate verdict's `approval_expiration_time`
-   * (optional; each poll response may carry a newer one).
+   * (optional; each poll response may carry a newer one). `signal` cancels
+   * this wait only (fails safe with `ApprovalRejectedError`).
    */
   async waitForDecision(
     workflowId: string,
     runId: string,
     activityId: string,
-    expiresAt?: string | null
+    expiresAt?: string | null,
+    signal?: AbortSignal
   ): Promise<ApprovalResult> {
+    const abortSignal =
+      signal && this.abortSignal ? AbortSignal.any([this.abortSignal, signal]) : (signal ?? this.abortSignal);
     const startedAt = performance.now();
     let expiresAtMs = parseApprovalExpiration(expiresAt);
     let attempt = 0;
     let consecutiveFailures = 0;
     for (;;) {
-      this.throwIfAborted();
+      if (abortSignal?.aborted) throw ApprovalPoller.abortRejection();
       let result: ApprovalResult | null;
       try {
-        result = await this.client.pollApproval(workflowId, runId, activityId, this.abortSignal);
+        result = await this.client.pollApproval(workflowId, runId, activityId, abortSignal);
       } catch (error) {
-        this.rejectIfAborted(error);
+        ApprovalPoller.rejectIfAborted(error, abortSignal);
       }
       if (ApprovalPoller.isTerminal(result)) return result as ApprovalResult;
       expiresAtMs = parseApprovalExpiration(result?.approvalExpirationTime) ?? expiresAtMs;
@@ -172,9 +177,9 @@ export class ApprovalPoller {
         throw new ApprovalTimeoutError(Math.round(limitMs));
       }
       try {
-        await sleep(this.nextInterval(attempt), this.abortSignal);
+        await sleep(this.nextInterval(attempt), abortSignal);
       } catch (error) {
-        this.rejectIfAborted(error);
+        ApprovalPoller.rejectIfAborted(error, abortSignal);
       }
       attempt += 1;
     }

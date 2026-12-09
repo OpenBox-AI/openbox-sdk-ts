@@ -34,8 +34,15 @@ export interface FrameworkAdapter {
    * from `result.raw`; the runtime passes the originating `ActivityContext`
    * (lifecycle events build one from the event). Optional so adapters that
    * predate this argument still satisfy the interface.
+   *
+   * `signal` is the caller's per-call cancel (e.g. the user stopped the agent
+   * run): an aborted wait must fail safe — the operation does not run.
    */
-  handleApproval(result: EvaluationResult, context?: ActivityContext | null): Promise<void>;
+  handleApproval(
+    result: EvaluationResult,
+    context?: ActivityContext | null,
+    signal?: AbortSignal
+  ): Promise<void>;
 
   /**
    * Optional synchronous approval seam for frameworks/wrappers that cannot
@@ -119,7 +126,11 @@ export class CoreAdapter implements FrameworkAdapter {
     this.poller = options.approvalPoller ?? null;
   }
 
-  async handleApproval(result: EvaluationResult, context?: ActivityContext | null): Promise<void> {
+  async handleApproval(
+    result: EvaluationResult,
+    context?: ActivityContext | null,
+    signal?: AbortSignal
+  ): Promise<void> {
     if (this.poller === null) {
       throw new ApprovalRejectedError(
         "REQUIRE_APPROVAL verdict but no approval flow is configured — failing safe (operation not run)"
@@ -138,12 +149,14 @@ export class CoreAdapter implements FrameworkAdapter {
       );
     }
     // The verdict's approval_expiration_time is the approval's lifetime: the
-    // wait lasts that long unless the caller set a shorter client limit.
+    // wait lasts that long unless the caller set a shorter client limit or
+    // cancels it with `signal`.
     const approval = await this.poller.waitForDecision(
       ids.workflowId,
       ids.runId,
       ids.activityId,
-      result.approvalExpirationTime
+      result.approvalExpirationTime,
+      signal
     );
     if (approval.allowShaped) return;
     if (approval.expired) {

@@ -90,8 +90,29 @@ describe("ApprovalPoller.waitForDecision — abortSignal (shutdown cancellation)
     controller.abort();
 
     await expect(pending).rejects.toBeInstanceOf(ApprovalRejectedError);
-    await expect(pending).rejects.toThrow(/aborted \(shutdown\)/);
+    await expect(pending).rejects.toThrow(/approval wait aborted/);
     expect(pollCount).toBe(1); // no further poll is issued after the abort
+  });
+});
+
+describe("ApprovalPoller.waitForDecision — per-call signal", () => {
+  it("cancels only the wait it was passed to, failing safe; the poller's other waits go on", async () => {
+    let polls = 0;
+    const poller = new ApprovalPoller(
+      fakeClient(() => {
+        polls += 1;
+        return Promise.resolve(polls < 6 ? PENDING : ApprovalResult.fromDict({ action: "allow" }));
+      }),
+      { pollIntervalMs: 20 }
+    );
+    const controller = new AbortController();
+    const cancelled = poller.waitForDecision("wf", "run", "act-1", null, controller.signal);
+    const other = poller.waitForDecision("wf", "run", "act-2");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    controller.abort();
+
+    await expect(cancelled).rejects.toBeInstanceOf(ApprovalRejectedError);
+    await expect(other).resolves.toMatchObject({ allowShaped: true });
   });
 });
 
@@ -138,6 +159,23 @@ describe("ApprovalPoller.waitForDecision — the approval's own expiry is the de
     await expect(poller.waitForDecision("wf", "run", "act", null)).rejects.toBeInstanceOf(
       ApprovalTimeoutError
     );
+  });
+
+  it("a poll that moves the expiry later keeps the wait alive past the verdict's original expiry", async () => {
+    let polls = 0;
+    const poller = new ApprovalPoller(
+      fakeClient(() => {
+        polls += 1;
+        // The first poll pushes the expiry a minute out; the decision arrives
+        // well after the verdict's own 30 ms expiry has passed.
+        if (polls === 1) return Promise.resolve(pendingUntil(inMs(60_000)));
+        return Promise.resolve(polls < 25 ? PENDING : ApprovalResult.fromDict({ action: "allow" }));
+      }),
+      { pollIntervalMs: 5 }
+    );
+    const result = await poller.waitForDecision("wf", "run", "act", inMs(30));
+    expect(result.allowShaped).toBe(true);
+    expect(polls).toBe(25);
   });
 
   it("a caller-set limit wins over a later expiry and says the approval is still pending", async () => {
