@@ -7,6 +7,84 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Approval waits now last as long as the approval itself (PROD-1246). `CoreAdapter`
+  hands the verdict's `approval_expiration_time` to `ApprovalPoller.waitForDecision`
+  (new optional 4th argument), and each poll response can update it. The wait ends
+  when Core approves, rejects or expires the approval; if the expiry passes with no
+  terminal answer (polls failing or omitting the time) it ends as expired
+  (`ApprovalExpiredError`), never as allowed. Core sets the approval timeout per
+  agent with no upper bound, and a poll may move it later, so **there is no absolute
+  ceiling on the wait unless `maxWaitMs` is set** (the LangChain adapter's
+  `approvalMaxWaitMs`).
+- New `ApprovalPollerOptions.fallbackMaxWaitMs`: a limit used only when no
+  `maxWaitMs` is set and Core reported no expiry. `maxWaitMs` keeps its meaning: a
+  caller-set client limit that wins over the expiry.
+- A caller can cancel one approval wait: new optional `signal` on
+  `ApprovalPoller.waitForDecision` (5th argument), `FrameworkAdapter.handleApproval` /
+  `CoreAdapter.handleApproval` (3rd argument), `OpenBoxRuntime.evaluateLifecycle`
+  (`{ signal }` option) and `HookEvaluationInput.signal` for `preflight`. An aborted
+  wait fails safe with `ApprovalRejectedError`; the operation does not run.
+- `ApprovalTimeoutError` (class unchanged) now says the approval is still pending on
+  the OpenBox platform and that the operation did not run; `maxWaitMs: 0` reports the
+  client limit, not "repeated poll failures".
+- Core reason codes named like `Object.prototype` members (`constructor`,
+  `__proto__`, `toString`) no longer resolve to those members in
+  `mapSigningError` / `mapAssertionError`; they get the generic message. Verdict
+  parsing was not affected (it reads a `Set`), and such a verdict name is now a
+  contract violation (below).
+- A `2xx` evaluate answer that is not a verdict (`{}`, `null`, `[]`, `"ok"`, a
+  `verdict`/`action` name the SDK does not know) used to parse as a silent ALLOW, and
+  an empty or non-JSON one followed `onApiError`. It is now a contract violation:
+  logged at ERROR and thrown as `GovernanceAPIError` under every `onApiError` policy.
+  A `2xx` whose body breaks off while being read is an outage (retried, then
+  `onApiError`).
+
+### Changed
+
+- Core refusals always block (PROD-926): HTTP 401, 402 or 403, or any body with
+  `refusal: true`, on evaluate or the approval poll. A refusal is never retried and
+  `onApiError` does not apply. Every refusal error carries Core's fields
+  (`CoreRefusalDetails`: `httpStatus`, `refusalReason`, `upgradeUrl`, `coreMessage`);
+  `isCoreRefusal(error)` recognizes both forms:
+  - **401/403 keep the error class they always threw** — `GovernanceAPIError`,
+    `OpenBoxSigningError`, `OpenBoxAssertionError` or `OpenBoxWorkloadAuthError`
+    (with its `stage` and `httpStatus`) — so wrappers that fail closed by class,
+    such as published `@openbox-ai/openbox-mastra-sdk` 2.0.0, keep blocking. The
+    fields are added to that error.
+  - 402, or `refusal: true` on any other status (including `200` and `5xx`), throws
+    the new `GovernanceRefusalError` (a `GovernanceBlockedError` with verdict HALT).
+    A 402 under `fail_open` used to fail open on v1/v2.
+  The body is parsed leniently: a missing or non-JSON body still refuses on the
+  status. Core's text is capped at 500 characters with control characters flattened,
+  and `upgradeUrl` is kept only when it is an http(s) URL.
+- Evaluate outages are retried (PROD-293): a timeout, network error or `5xx` (with no
+  `refusal: true`) is retried up to 3 attempts with exponential backoff (200 ms, 400 ms),
+  inside the existing `timeoutSeconds` budget, then `onApiError` applies. The first
+  request always gets the whole timeout for itself, as before, however long identity
+  setup took. Retries only use what is left of `timeoutSeconds` counted from the call's
+  start, identity setup included, so a slow token or a first attempt that times out
+  leaves no room to retry. Fallback reasons keep their prefixes
+  (`Governance API unreachable: …`, `Governance API error: HTTP <status> …`).
+- IAM v3 workload acquisition (bootstrap and token exchange together) is bounded by
+  one `timeoutSeconds`; it was one each. Failing to get a workload token or bootstrap
+  — a timeout, a refusal, an outage or a malformed answer, on first use or on renewal
+  — throws `OpenBoxWorkloadAuthError` under every `onApiError` policy: a credential
+  failure, never a fallback ALLOW (unchanged; now pinned by tests for renewal). A v2
+  identity-bootstrap failure throws too.
+- Every attempt carries the same `Idempotency-Key` header. Once the first attempt has
+  completed on Core, a retry with that key gets the stored verdict back instead of a
+  second evaluation. **A retry sent while the first attempt is still running on Core
+  is not deduplicated** (Core keeps no in-flight marker), so a gateway timeout or a
+  reset mid-request can still record the event twice. Core retains the full verdict
+  for each key for 24 hours; that retention, now applied to all TS SDK traffic, needs
+  Core owners' sign-off.
+- Any other `4xx` on evaluate with no `refusal: true` is not retried. v1/v2 follow
+  `onApiError` as before; v3 keeps throwing a contract error (unchanged).
+- Every fail-open is logged at ERROR: "OpenBox governance unavailable — action allowed
+  without policy evaluation (<policy>): <status or error class> <Core message>".
+
 ## [2.1.0] - 2026-10-01
 
 ### Fixed

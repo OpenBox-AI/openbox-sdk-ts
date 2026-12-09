@@ -39,6 +39,7 @@ import {
   WORKLOAD_KID,
   WORKLOAD_PEM,
   WorkloadFakeEndpoints,
+  type Responder,
   decodeJwt,
   jsonResponse,
   recordingLogger,
@@ -291,6 +292,7 @@ describe("no protocol downgrade, under every outage policy", () => {
       const error: unknown = await client.evaluate(PAYLOAD).catch((e: unknown) => e);
       expect(error).toBeInstanceOf(GovernanceAPIError);
       expect((error as Error).message).toMatch(/contract error, not an outage/);
+      expect(endpoints.callsTo(EVALUATE_PATH_V3)).toHaveLength(1); // a request error is never retried
     }
   );
 
@@ -398,6 +400,66 @@ describe("redirects on v3 runtime requests", () => {
     await client.evaluate(PAYLOAD);
     expect(inits).toHaveLength(1);
     expect(inits[0]?.redirect).toBeUndefined();
+  });
+});
+
+describe("identity setup does not eat the evaluate request's timeout", () => {
+  it("a slow token exchange (800 ms of a 1 s timeout) still gets Core's BLOCK answered in 300 ms", async () => {
+    const endpoints = new WorkloadFakeEndpoints();
+    const mintToken = endpoints.token;
+    endpoints.token = async (call) => {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      return mintToken(call);
+    };
+    endpoints.evaluate = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return jsonResponse(200, { verdict: "block", reason: "policy says no" });
+    };
+    const logger = recordingLogger();
+    const client = workloadClient(endpoints, { timeoutSeconds: 1, onApiError: "fail_open", logger });
+
+    const result = await client.evaluate(PAYLOAD);
+    expect(result.verdict).toBe("block");
+    expect(result.fallbackUsed).toBe(false);
+    expect(endpoints.callsTo(EVALUATE_PATH_V3)).toHaveLength(1);
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("identity setup counts against the retry budget: 900 ms of token, then a fast 503, leaves no room to retry", async () => {
+    const endpoints = new WorkloadFakeEndpoints();
+    const mintToken = endpoints.token;
+    endpoints.token = async (call) => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      return mintToken(call);
+    };
+    endpoints.evaluate = () => jsonResponse(503, { code: 503, message: "busy" });
+    const client = workloadClient(endpoints, { timeoutSeconds: 1, onApiError: "fail_open" });
+
+    const result = await client.evaluate(PAYLOAD);
+    expect(result.fallbackUsed).toBe(true);
+    expect(endpoints.callsTo(EVALUATE_PATH_V3)).toHaveLength(1); // ~100 ms left < the 200 ms backoff
+  });
+
+  it("bootstrap and token exchange share ONE timeout: 600 ms + 600 ms of a 1 s timeout blocks under fail_open", async () => {
+    const endpoints = new WorkloadFakeEndpoints();
+    const slow =
+      (respond: Responder): Responder =>
+      async (call) => {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        return respond(call);
+      };
+    endpoints.bootstrap = slow(endpoints.bootstrap);
+    endpoints.token = slow(endpoints.token);
+    const logger = recordingLogger();
+    const client = workloadClient(endpoints, { timeoutSeconds: 1, onApiError: "fail_open", logger });
+
+    const started = performance.now();
+    const error = await client.evaluate(PAYLOAD).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(OpenBoxWorkloadAuthError);
+    expect((error as OpenBoxWorkloadAuthError).stage).toBe("token");
+    expect(performance.now() - started).toBeLessThan(1150);
+    expect(endpoints.callsTo(EVALUATE_PATH_V3)).toHaveLength(0);
+    expect(logger.all()).not.toContain("action allowed without policy evaluation");
   });
 });
 
