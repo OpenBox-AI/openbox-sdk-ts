@@ -517,10 +517,35 @@ describe("a 200 that is not a verdict is a contract violation: it blocks under e
     }
   });
 
-  it("a 200 that is not JSON at all stays an outage that follows onApiError", async () => {
-    const result = await client(async () => new Response("<html>proxy</html>"), { onApiError: "fail_open" }).evaluate({});
+  it("a 200 that is not JSON, or is empty, blocks under fail_open too", async () => {
+    for (const text of ["<html>proxy login</html>", ""]) {
+      const error = await client(async () => new Response(text), { onApiError: "fail_open" })
+        .evaluate({})
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(GovernanceAPIError);
+      expect((error as Error).message).toContain("not JSON");
+    }
+  });
+
+  it("a 200 whose body breaks off while being read is an outage: retried, then onApiError", async () => {
+    let calls = 0;
+    const brokenBody = (async () => {
+      calls += 1;
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new TypeError("terminated: other side closed"));
+          }
+        })
+      );
+    }) as typeof fetch;
+    const result = await client(brokenBody, { onApiError: "fail_open" }).evaluate({});
+    expect(calls).toBe(3);
     expect(result.fallbackUsed).toBe(true);
-    expect(result.reason).toContain("unparseable body");
+    expect(result.reason).toMatch(/^Governance API unreachable: the HTTP 200 body could not be read/);
+    await expect(client(brokenBody, { onApiError: "fail_closed" }).evaluate({})).rejects.toBeInstanceOf(
+      GovernanceAPIError
+    );
   });
 });
 

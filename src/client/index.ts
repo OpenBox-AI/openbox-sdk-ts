@@ -700,8 +700,9 @@ export class OpenBoxClient {
    *   every policy: a credential failure, never an outage to fail open on;
    * - other 4xx → not retried; v1/v2 follow `onApiError`, v3 throws a
    *   contract error (408/429 follow `onApiError` on every version);
-   * - a 200 that is JSON but not a verdict (`{}`, `null`, `[]`, an unknown
-   *   verdict name) → a contract violation: throws under every policy.
+   * - a 2xx that is not a verdict (`{}`, `null`, `[]`, an unknown verdict
+   *   name, a body that is not JSON) → a contract violation: throws under
+   *   every policy. A 2xx whose body breaks off while being read is an outage.
    * Every fail-open is logged at ERROR. On v3, a workload-acquisition failure
    * throws before any request and a redirect is refused (thrown).
    */
@@ -741,11 +742,16 @@ export class OpenBoxClient {
       }
       if (response !== null) {
         const text = await safeText(response);
-        const body = parseJsonText(text);
-        const refusal = refusalFromBody(response.status, body);
-        if (refusal) return this.refuse("evaluate", response, prepared, refusal, text);
-        if (response.status < 500) return this.evaluateResponse(response, prepared, payload, text, body);
-        outage = `Governance API error: ${httpDetail(response.status, body)}`;
+        if (text === null && response.status >= 200 && response.status < 300) {
+          // The answer broke off while being read: an outage, not a malformed verdict.
+          outage = `Governance API unreachable: the HTTP ${response.status} body could not be read`;
+        } else {
+          const body = parseJsonText(text);
+          const refusal = refusalFromBody(response.status, body);
+          if (refusal) return this.refuse("evaluate", response, prepared, refusal, text);
+          if (response.status < 500) return this.evaluateResponse(response, prepared, payload, text, body);
+          outage = `Governance API error: ${httpDetail(response.status, body)}`;
+        }
       }
       const backoffMs = EVALUATE_RETRY_BASE_MS * 2 ** (attempt - 1);
       if (attempt >= EVALUATE_MAX_ATTEMPTS || deadline - performance.now() <= backoffMs) {
@@ -758,8 +764,8 @@ export class OpenBoxClient {
 
   /**
    * A non-refusal, non-5xx evaluate answer: a verdict, a request error (no
-   * retry, `onApiError`), or a 200 that is not a verdict (contract violation).
-   * `body` is the parsed `text`, `undefined` when absent or not JSON.
+   * retry, `onApiError`), or a 2xx that is not a verdict (contract violation).
+   * `body` is the parsed `text`, `undefined` when empty or not JSON.
    */
   private evaluateResponse(
     response: Response,
@@ -777,14 +783,11 @@ export class OpenBoxClient {
     if (response.status >= 400) {
       return this.networkFailure(`Governance API error: ${httpDetail(response.status, body)}`, payload);
     }
-    if (body === undefined) {
-      return this.networkFailure(`Governance API returned unparseable body (HTTP ${response.status})`, payload);
-    }
     if (!isVerdictBody(body)) {
-      // Parsed lenient, this body would be a silent ALLOW. It is not Core's
-      // verdict (a proxy, a followed redirect, a verdict name this SDK does
-      // not know): block whatever onApiError says, never fail open.
-      const shape = coreText(JSON.stringify(body), 200);
+      // Not Core's verdict (a proxy page, a followed redirect, an empty body, a
+      // verdict name this SDK does not know); parsed lenient it would be a
+      // silent ALLOW. Block whatever onApiError says, never fail open.
+      const shape = body === undefined ? `not JSON: ${coreText(text ?? "", 200)}` : coreText(JSON.stringify(body), 200);
       this.logger.error(
         `OpenBox evaluate answered HTTP ${response.status} without a known verdict (${shape}); ` +
           "contract violation, blocking regardless of onApiError."

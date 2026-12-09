@@ -210,7 +210,8 @@ and sends every request to `/api/v3/*` with `Authorization: Bearer <API key>` pl
   is evaluated again. Any other `4xx` is not retried: on v1/v2 it follows
   `onApiError`; on v3 it stays a contract error that throws (above). A `200` that is
   JSON but not a known verdict is a contract violation that throws under every
-  policy. Every fail-open is logged at ERROR.
+  policy, and so is an empty or non-JSON `2xx`; a body that breaks off mid-read is an
+  outage. Every fail-open is logged at ERROR.
 - **Approval waits** last until Core approves, rejects or expires the approval
   (its `approval_expiration_time`, which a poll may move). Core's approval timeout
   has no upper bound, so there is no absolute ceiling unless you set

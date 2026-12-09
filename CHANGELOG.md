@@ -34,11 +34,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `mapSigningError` / `mapAssertionError`; they get the generic message. Verdict
   parsing was not affected (it reads a `Set`), and such a verdict name is now a
   contract violation (below).
-- A `200` evaluate answer that is JSON but not a verdict (`{}`, `null`, `[]`, `"ok"`,
-  a `verdict`/`action` name the SDK does not know) used to parse as a silent ALLOW.
-  It is now a contract violation: logged at ERROR and thrown as `GovernanceAPIError`
-  under every `onApiError` policy. A `200` that is not JSON at all still follows
-  `onApiError`.
+- A `2xx` evaluate answer that is not a verdict (`{}`, `null`, `[]`, `"ok"`, a
+  `verdict`/`action` name the SDK does not know) used to parse as a silent ALLOW, and
+  an empty or non-JSON one followed `onApiError`. It is now a contract violation:
+  logged at ERROR and thrown as `GovernanceAPIError` under every `onApiError` policy.
+  A `2xx` whose body breaks off while being read is an outage (retried, then
+  `onApiError`).
 
 ### Changed
 
