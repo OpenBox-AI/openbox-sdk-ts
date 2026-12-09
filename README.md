@@ -192,14 +192,31 @@ and sends every request to `/api/v3/*` with `Authorization: Bearer <API key>` pl
   that throws; network
   failures and `5xx`/`408`/`429` after successful authentication keep `onApiError`.
 - **Core's error contract (every version).** A refusal — `401`/`402`/`403`, or any
-  body with `refusal: true` — throws `GovernanceRefusalError` (Core's `message`,
-  `refusal_reason`, status, `upgrade_url`), never retried, whatever `onApiError`
-  says. An outage — timeout, network error, `5xx` — on evaluate is retried (at most
-  3 attempts, exponential backoff, one `Idempotency-Key` for all attempts; the first
-  attempt gets the whole `timeoutSeconds`, retries only the budget it left) and then
-  follows `onApiError`. Any other `4xx` is not retried: on
-  v1/v2 it follows `onApiError`; on v3 it stays a contract error that throws (above).
-  Every fail-open is logged at ERROR.
+  body with `refusal: true` — always throws, never retried, whatever `onApiError`
+  says. A `401`/`403` throws the auth error class it always did (`GovernanceAPIError`,
+  `OpenBoxSigningError`, `OpenBoxAssertionError`, or on v3 `OpenBoxWorkloadAuthError`
+  with `stage: "runtime"`); a `402` or
+  `refusal: true` on any other status throws `GovernanceRefusalError`. Both carry
+  Core's `coreMessage`, `refusalReason`, `httpStatus` and `upgradeUrl`
+  (`isCoreRefusal(error)`). An outage — timeout, network error, `5xx` — on evaluate
+  is retried (at most 3 attempts, exponential backoff) and then follows
+  `onApiError`; the first request gets the whole `timeoutSeconds` for itself, and
+  retries only use what is left of `timeoutSeconds` counted from the call's start,
+  identity setup included. Workload acquisition (bootstrap plus token exchange) is
+  bounded by one `timeoutSeconds`, and failing to get a token — on first use or on
+  renewal, timed out, refused or malformed — throws under every policy. All attempts
+  share one `Idempotency-Key`: Core returns the stored verdict to a retry only once
+  the first attempt has completed — a retry sent while it is still running on Core
+  is evaluated again. Any other `4xx` is not retried: on v1/v2 it follows
+  `onApiError`; on v3 it stays a contract error that throws (above). A `200` that is
+  JSON but not a known verdict is a contract violation that throws under every
+  policy. Every fail-open is logged at ERROR.
+- **Approval waits** last until Core approves, rejects or expires the approval
+  (its `approval_expiration_time`, which a poll may move). Core's approval timeout
+  has no upper bound, so there is no absolute ceiling unless you set
+  `ApprovalPoller`'s `maxWaitMs`. Cancel one wait with a `signal`
+  (`runtime.preflight({ ..., signal })`, `runtime.evaluateLifecycle(event, { signal })`);
+  a cancelled wait fails safe (`ApprovalRejectedError`).
 - **Renewal.** Tokens are cached per client for at most 300 s and renewed 30 s before
   that; each renewal re-fetches bootstrap, so a new activation is picked up without a
   restart. A refresh-due token is never used, even when renewal fails. Concurrent
