@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { ApprovalPoller } from "../src/approvals/index.js";
 import type { OpenBoxClient } from "../src/client/index.js";
 import { ApprovalResult } from "../src/contracts/results.js";
-import { ApprovalRejectedError, ApprovalTimeoutError } from "../src/errors/index.js";
+import { ApprovalRejectedError, ApprovalTimeoutError, GovernanceRefusalError } from "../src/errors/index.js";
 
 /** Fake client exposing only pollApproval — the sole surface ApprovalPoller uses. */
 function fakeClient(
@@ -27,6 +27,24 @@ describe("ApprovalPoller.waitForDecision", () => {
     );
     const result = await poller.waitForDecision("wf", "run", "act");
     expect(result.allowShaped).toBe(true);
+  });
+
+  it("a poll that throws (a Core refusal) ends the wait with that error at once, not as a failed poll", async () => {
+    let polls = 0;
+    const refusal = new GovernanceRefusalError("quota exceeded", {
+      httpStatus: 402,
+      refusalReason: "QUOTA_EXCEEDED",
+      upgradeUrl: null
+    });
+    const poller = new ApprovalPoller(
+      fakeClient(() => {
+        polls += 1;
+        return Promise.reject(refusal);
+      }),
+      { pollIntervalMs: 1, maxConsecutiveFailures: 1000 }
+    );
+    await expect(poller.waitForDecision("wf", "run", "act")).rejects.toBe(refusal);
+    expect(polls).toBe(1);
   });
 
   it("raises ApprovalTimeoutError after N consecutive poll failures (Core unreachable)", async () => {

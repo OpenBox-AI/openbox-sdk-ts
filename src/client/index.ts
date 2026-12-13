@@ -725,36 +725,9 @@ export class OpenBoxClient {
       // what is left of the budget. AbortSignal.timeout takes an integer.
       const attemptTimeoutMs =
         attempt === 1 ? this.timeoutMs : Math.max(1, Math.floor(deadline - performance.now()));
-      let response: Response | null = null;
-      // Outage reasons keep the prefixes wrappers match to retry
-      // ("Governance API unreachable:", "Governance API error: HTTP <status>").
-      let outage = "";
-      try {
-        response = await runAsInternal(() =>
-          this.fetchImpl(prepared.url, {
-            method: "POST",
-            headers: prepared.headers,
-            body: prepared.body,
-            signal: AbortSignal.timeout(attemptTimeoutMs),
-            ...redirectPolicy(prepared)
-          })
-        );
-      } catch (e) {
-        outage = `Governance API unreachable: ${errorName(e)}: ${errorMessage(e)}`;
-      }
-      if (response !== null) {
-        const text = await safeText(response);
-        if (text === null && response.status >= 200 && response.status < 300) {
-          // The answer broke off while being read: an outage, not a malformed verdict.
-          outage = `Governance API unreachable: the HTTP ${response.status} body could not be read`;
-        } else {
-          const body = parseJsonText(text);
-          const refusal = refusalFromBody(response.status, body);
-          if (refusal) return this.refuse("evaluate", response, prepared, refusal, text);
-          if (response.status < 500) return this.evaluateResponse(response, prepared, payload, text, body);
-          outage = `Governance API error: ${httpDetail(response.status, body)}`;
-        }
-      }
+      const outcome = await this.evaluateAttempt(prepared, payload, attemptTimeoutMs);
+      if (typeof outcome !== "string") return outcome;
+      const outage = outcome;
       const backoffMs = EVALUATE_RETRY_BASE_MS * 2 ** (attempt - 1);
       // Retry only when the retry would get at least as long as the wait before
       // it; a request sent with a few ms left is doomed and may still bill.
@@ -764,6 +737,43 @@ export class OpenBoxClient {
       this.logger.warn(`${outage}; retry ${attempt + 1}/${EVALUATE_MAX_ATTEMPTS} in ${backoffMs}ms`);
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
     }
+  }
+
+  /**
+   * One evaluate request. Returns the result (a verdict, or a request error's
+   * `onApiError` outcome) or, for an outage to retry, its reason; a refusal or
+   * a contract violation throws. Outage reasons keep the prefixes wrappers
+   * match to retry ("Governance API unreachable:", "Governance API error: HTTP <status>").
+   */
+  private async evaluateAttempt(
+    prepared: PreparedRequest,
+    payload: JsonValue,
+    timeoutMs: number
+  ): Promise<EvaluationResult | string> {
+    let response: Response;
+    try {
+      response = await runAsInternal(() =>
+        this.fetchImpl(prepared.url, {
+          method: "POST",
+          headers: prepared.headers,
+          body: prepared.body,
+          signal: AbortSignal.timeout(timeoutMs),
+          ...redirectPolicy(prepared)
+        })
+      );
+    } catch (e) {
+      return `Governance API unreachable: ${errorName(e)}: ${errorMessage(e)}`;
+    }
+    const text = await safeText(response);
+    if (text === null && response.status >= 200 && response.status < 300) {
+      // The answer broke off while being read: an outage, not a malformed verdict.
+      return `Governance API unreachable: the HTTP ${response.status} body could not be read`;
+    }
+    const body = parseJsonText(text);
+    const refusal = refusalFromBody(response.status, body);
+    if (refusal) return this.refuse("evaluate", response, prepared, refusal, text);
+    if (response.status < 500) return this.evaluateResponse(response, prepared, payload, text, body);
+    return `Governance API error: ${httpDetail(response.status, body)}`;
   }
 
   /**
@@ -848,9 +858,9 @@ export class OpenBoxClient {
     if (response.status === 401 || response.status === 403) {
       throw Object.assign(this.authRejection(op, response, prepared, text), refusal);
     }
+    const status = refusal.refusalReason ? `HTTP ${refusal.httpStatus} ${refusal.refusalReason}` : `HTTP ${refusal.httpStatus}`;
     this.logger.error(
-      `OpenBox ${op} refused by Core (HTTP ${refusal.httpStatus}` +
-        `${refusal.refusalReason ? ` ${refusal.refusalReason}` : ""}): ${refusal.coreMessage}. ` +
+      `OpenBox ${op} refused by Core (${status}): ${refusal.coreMessage}. ` +
         "Blocking regardless of onApiError; not retried."
     );
     throw new GovernanceRefusalError(refusal.coreMessage, refusal);

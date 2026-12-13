@@ -155,12 +155,7 @@ export class ApprovalPoller {
     let consecutiveFailures = 0;
     for (;;) {
       if (abortSignal?.aborted) throw ApprovalPoller.abortRejection();
-      let result: ApprovalResult | null;
-      try {
-        result = await this.client.pollApproval(workflowId, runId, activityId, abortSignal);
-      } catch (error) {
-        ApprovalPoller.rejectIfAborted(error, abortSignal);
-      }
+      const result = await this.pollOnce(workflowId, runId, activityId, abortSignal);
       if (ApprovalPoller.isTerminal(result)) return result as ApprovalResult;
       expiresAtMs = parseApprovalExpiration(result?.approvalExpirationTime) ?? expiresAtMs;
       // Core's own deadline passed but no poll said so (polls failing, or the
@@ -169,19 +164,38 @@ export class ApprovalPoller {
         return ApprovalResult.fromDict({ ...(result?.raw ?? {}), expired: true });
       }
       consecutiveFailures = result === null ? consecutiveFailures + 1 : 0;
-      if (consecutiveFailures >= this.maxConsecutiveFailures) {
-        throw new ApprovalTimeoutError();
-      }
-      const limitMs = this.limitMs(expiresAtMs);
-      if (limitMs !== null && performance.now() - startedAt >= limitMs) {
-        throw new ApprovalTimeoutError(Math.round(limitMs));
-      }
+      this.throwIfClientLimitReached(consecutiveFailures, expiresAtMs, startedAt);
       try {
         await sleep(this.nextInterval(attempt), abortSignal);
       } catch (error) {
         ApprovalPoller.rejectIfAborted(error, abortSignal);
       }
       attempt += 1;
+    }
+  }
+
+  /** One poll; `null` is a failed poll (retried). An abort fails safe; other errors propagate. */
+  private async pollOnce(
+    workflowId: string,
+    runId: string,
+    activityId: string,
+    abortSignal: AbortSignal | undefined
+  ): Promise<ApprovalResult | null> {
+    try {
+      return await this.client.pollApproval(workflowId, runId, activityId, abortSignal);
+    } catch (error) {
+      ApprovalPoller.rejectIfAborted(error, abortSignal);
+    }
+  }
+
+  /** Throw `ApprovalTimeoutError` once polls keep failing or the client-side wait limit has run out. */
+  private throwIfClientLimitReached(consecutiveFailures: number, expiresAtMs: number | null, startedAt: number): void {
+    if (consecutiveFailures >= this.maxConsecutiveFailures) {
+      throw new ApprovalTimeoutError();
+    }
+    const limitMs = this.limitMs(expiresAtMs);
+    if (limitMs !== null && performance.now() - startedAt >= limitMs) {
+      throw new ApprovalTimeoutError(Math.round(limitMs));
     }
   }
 }
