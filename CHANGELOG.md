@@ -67,7 +67,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   request always gets the whole timeout for itself, as before, however long identity
   setup took. Retries only use what is left of `timeoutSeconds` counted from the call's
   start, identity setup included, so a slow token or a first attempt that times out
-  leaves no room to retry. Fallback reasons keep their prefixes
+  leaves no room to retry. A retry is sent only when at least twice its backoff is
+  left, so it never goes out with a few milliseconds of budget. Fallback reasons keep their prefixes
   (`Governance API unreachable: …`, `Governance API error: HTTP <status> …`).
 - IAM v3 workload acquisition (bootstrap and token exchange together) is bounded by
   one `timeoutSeconds`; it was one each. Failing to get a workload token or bootstrap

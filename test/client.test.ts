@@ -429,12 +429,13 @@ describe("outages retry inside the timeout budget; request errors do not; every 
 describe("the retry budget is capped by timeoutSeconds", () => {
   it("a retry only gets what attempt 1 left, so the whole call ends near timeoutSeconds", async () => {
     let calls = 0;
-    // Attempt 1 fails fast-ish (503 after 150 ms); attempt 2 hangs until its own signal aborts.
+    // Attempt 1 fails fast-ish (503 after 50 ms, leaving more than twice the 200 ms backoff);
+    // attempt 2 hangs until its own signal aborts.
     const fetchImpl = ((_url: string | URL | Request, init?: RequestInit) =>
       new Promise<Response>((resolve, reject) => {
         calls += 1;
         if (calls === 1) {
-          setTimeout(() => resolve(jsonResponse({ code: 503, message: "busy" }, 503)), 150);
+          setTimeout(() => resolve(jsonResponse({ code: 503, message: "busy" }, 503)), 50);
           return;
         }
         init?.signal?.addEventListener(
@@ -450,8 +451,22 @@ describe("the retry budget is capped by timeoutSeconds", () => {
     const elapsed = performance.now() - started;
     expect(calls).toBe(2);
     expect(result.fallbackUsed).toBe(true);
-    // 150 ms + 200 ms backoff + the ~150 ms left. A retry with a fresh 500 ms would end near 850 ms.
-    expect(elapsed).toBeLessThan(700);
+    // 50 ms + 200 ms backoff + the ~250 ms left. A retry with a fresh 500 ms would end near 750 ms.
+    expect(elapsed).toBeLessThan(650);
+  });
+
+  it("no retry when less than twice the backoff is left: the retry would get less time than the wait before it", async () => {
+    let calls = 0;
+    // 503 at ~700 ms of a 1 s budget: ~300 ms left, backoff 200 ms, so a retry would get ~100 ms.
+    const fetchImpl = (() =>
+      new Promise<Response>((resolve) => {
+        calls += 1;
+        setTimeout(() => resolve(jsonResponse({ code: 503, message: "busy" }, 503)), 700);
+      })) as typeof fetch;
+    const result = await client(fetchImpl, { onApiError: "fail_open", timeoutSeconds: 1 }).evaluate({});
+    expect(calls).toBe(1);
+    expect(result.fallbackUsed).toBe(true);
+    expect(result.reason).toBe("Governance API error: HTTP 503 busy");
   });
 });
 

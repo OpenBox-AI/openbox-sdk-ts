@@ -756,7 +756,9 @@ export class OpenBoxClient {
         }
       }
       const backoffMs = EVALUATE_RETRY_BASE_MS * 2 ** (attempt - 1);
-      if (attempt >= EVALUATE_MAX_ATTEMPTS || deadline - performance.now() <= backoffMs) {
+      // Retry only when the retry would get at least as long as the wait before
+      // it; a request sent with a few ms left is doomed and may still bill.
+      if (attempt >= EVALUATE_MAX_ATTEMPTS || deadline - performance.now() <= 2 * backoffMs) {
         return this.networkFailure(attempt > 1 ? `${outage} (after ${attempt} attempts)` : outage, payload);
       }
       this.logger.warn(`${outage}; retry ${attempt + 1}/${EVALUATE_MAX_ATTEMPTS} in ${backoffMs}ms`);

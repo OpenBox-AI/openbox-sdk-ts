@@ -202,7 +202,8 @@ and sends every request to `/api/v3/*` with `Authorization: Bearer <API key>` pl
   is retried (at most 3 attempts, exponential backoff) and then follows
   `onApiError`; the first request gets the whole `timeoutSeconds` for itself, and
   retries only use what is left of `timeoutSeconds` counted from the call's start,
-  identity setup included. Workload acquisition (bootstrap plus token exchange) is
+  identity setup included, and a retry is sent only when at least twice its backoff
+  is left. Workload acquisition (bootstrap plus token exchange) is
   bounded by one `timeoutSeconds`, and failing to get a token — on first use or on
   renewal, timed out, refused or malformed — throws under every policy. All attempts
   share one `Idempotency-Key` and one `X-Request-ID` (Core meters an evaluation per
