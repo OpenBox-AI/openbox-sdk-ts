@@ -709,7 +709,8 @@ export class OpenBoxClient {
   async evaluate(payload: JsonValue): Promise<EvaluationResult> {
     // One key for every attempt: once attempt 1 has completed, Core replays its
     // verdict for the same key instead of evaluating again. A retry sent while
-    // attempt 1 is still running on Core is NOT deduplicated.
+    // attempt 1 is still running on Core is NOT deduplicated, but it is metered
+    // once: Core bills by X-Request-ID and invents a new one when it is absent.
     const idempotencyKey = globalThis.crypto.randomUUID();
     // The retry budget counts from the call's start, identity setup included.
     const deadline = performance.now() + this.timeoutMs;
@@ -718,6 +719,7 @@ export class OpenBoxClient {
       // rejected), same body bytes. A credential failure here throws.
       const prepared = await this.prepared("evaluate", payload);
       prepared.headers[IDEMPOTENCY_KEY_HEADER] = idempotencyKey;
+      prepared.headers[REQUEST_ID_HEADER] = idempotencyKey;
       // The first request gets the whole timeout whatever identity setup took
       // (a slow token must not starve it into a fail-open); a retry only gets
       // what is left of the budget. AbortSignal.timeout takes an integer.
@@ -1223,6 +1225,8 @@ const REFUSAL_STATUSES = new Set([401, 402, 403]);
 
 /** Core's evaluate idempotency header (a repeated key replays the original verdict). */
 export const IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
+/** Core meters one evaluation per value; the same on every retry of one evaluation. */
+export const REQUEST_ID_HEADER = "X-Request-ID";
 // Outage retries for evaluate: at most this many attempts, all inside the
 // client's timeoutSeconds budget, with exponential backoff between them.
 const EVALUATE_MAX_ATTEMPTS = 3;

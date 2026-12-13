@@ -205,9 +205,10 @@ and sends every request to `/api/v3/*` with `Authorization: Bearer <API key>` pl
   identity setup included. Workload acquisition (bootstrap plus token exchange) is
   bounded by one `timeoutSeconds`, and failing to get a token — on first use or on
   renewal, timed out, refused or malformed — throws under every policy. All attempts
-  share one `Idempotency-Key`: Core returns the stored verdict to a retry only once
-  the first attempt has completed — a retry sent while it is still running on Core
-  is evaluated again. Any other `4xx` is not retried: on v1/v2 it follows
+  share one `Idempotency-Key` and one `X-Request-ID` (Core meters an evaluation per
+  `X-Request-ID`, so retries are billed once): Core returns the stored verdict to a
+  retry only once the first attempt has completed — a retry sent while it is still
+  running on Core is evaluated again. Any other `4xx` is not retried: on v1/v2 it follows
   `onApiError`; on v3 it stays a contract error that throws (above). A `200` that is
   JSON but not a known verdict is a contract violation that throws under every
   policy, and so is an empty or non-JSON `2xx`; a body that breaks off mid-read is an

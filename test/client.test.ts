@@ -365,6 +365,31 @@ describe("outages retry inside the timeout budget; request errors do not; every 
     expect(keys[1]).toBe(keys[0]);
   });
 
+  it("every attempt of one evaluation sends the same X-Request-ID (Core meters by it); each evaluation gets its own", async () => {
+    const requestIds: (string | null)[] = [];
+    const idempotencyKeys: (string | null)[] = [];
+    const answers = [
+      jsonResponse({ code: 503, message: "busy" }, 503),
+      jsonResponse({ verdict: "block", reason: "nope" }),
+      jsonResponse({ verdict: "allow" })
+    ];
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      requestIds.push(headers.get("X-Request-ID"));
+      idempotencyKeys.push(headers.get("Idempotency-Key"));
+      return answers.shift()!;
+    }) as typeof fetch;
+    const c = client(fetchImpl, { onApiError: "fail_open" });
+    expect((await c.evaluate({})).verdict).toBe(Verdict.BLOCK); // 503, then the retry
+    expect((await c.evaluate({})).verdict).toBe(Verdict.ALLOW); // a second evaluation
+    expect(requestIds).toHaveLength(3);
+    expect(requestIds[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(requestIds[1]).toBe(requestIds[0]); // the retry
+    expect(requestIds[2]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(requestIds[2]).not.toBe(requestIds[0]); // the second evaluation
+    expect(idempotencyKeys).toEqual(requestIds);
+  });
+
   it("a persistent outage under fail_closed throws after the retries", async () => {
     let calls = 0;
     const c = client(

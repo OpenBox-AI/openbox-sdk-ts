@@ -75,6 +75,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   — throws `OpenBoxWorkloadAuthError` under every `onApiError` policy: a credential
   failure, never a fallback ALLOW (unchanged; now pinned by tests for renewal). A v2
   identity-bootstrap failure throws too.
+- Every attempt of one evaluation carries the same `X-Request-ID`, a new one per
+  evaluation. Core meters an evaluation per `X-Request-ID` and invents one per
+  request when it is absent, so before this a retry sent while the first attempt was
+  still running was billed (and counted against the free-tier cap) a second time.
 - Every attempt carries the same `Idempotency-Key` header. Once the first attempt has
   completed on Core, a retry with that key gets the stored verdict back instead of a
   second evaluation. **A retry sent while the first attempt is still running on Core
