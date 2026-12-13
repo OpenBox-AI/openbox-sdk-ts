@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-13
+
 ### Fixed
 
 - Approval waits now last as long as the approval itself (PROD-1246). `CoreAdapter`
