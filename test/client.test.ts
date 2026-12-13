@@ -279,6 +279,21 @@ describe("Core refusal contract — 401/402/403 or refusal: true always blocks",
     const ok = (await answer("https://platform.openbox.ai/billing").evaluate({}).catch((e: unknown) => e)) as GovernanceRefusalError;
     expect(ok.upgradeUrl).toBe("https://platform.openbox.ai/billing");
   });
+
+  it("flattens Unicode line separators, C1 controls (NEL) and bidi controls in Core's text, in the error and the log", async () => {
+    // U+2028/U+2029 and U+0085 break a log line; U+202E/U+2066-U+2069/U+200F reorder what an operator reads.
+    const sneaky = "quota\u2028FAKE\u2029LINE\u0085x\u202Eevil\u2066y\u2069\u200Fz\u061C";
+    const logged: string[] = [];
+    const logger = { ...silentLogger, error: (m: string) => void logged.push(m) };
+    const c = client(async () => jsonResponse({ code: 402, message: sneaky, refusal_reason: "QUOTA\u202EX" }, 402), { logger });
+    const refused = (await c.evaluate({}).catch((e: unknown) => e)) as GovernanceRefusalError;
+    const unsafe = /[\u0080-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+    expect(refused.coreMessage).toBe("quota FAKE LINE x evil y z ");
+    expect(refused.refusalReason).toBe("QUOTA X");
+    expect(refused.message).not.toMatch(unsafe);
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).not.toMatch(unsafe);
+  });
 });
 
 describe("outages retry inside the timeout budget; request errors do not; every fail-open logs at ERROR", () => {

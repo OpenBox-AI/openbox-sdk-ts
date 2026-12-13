@@ -59,7 +59,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
     the new `GovernanceRefusalError` (a `GovernanceBlockedError` with verdict HALT).
     A 402 under `fail_open` used to fail open on v1/v2.
   The body is parsed leniently: a missing or non-JSON body still refuses on the
-  status. Core's text is capped at 500 characters with control characters flattened,
+  status. Core's text is capped at 500 characters with control characters (C0, C1,
+  Unicode line/paragraph separators and bidi controls) flattened,
   and `upgradeUrl` is kept only when it is an http(s) URL.
 - Evaluate outages are retried (PROD-293): a timeout, network error or `5xx` (with no
   `refusal: true`) is retried up to 3 attempts with exponential backoff (200 ms, 400 ms),

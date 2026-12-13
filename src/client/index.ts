@@ -1241,8 +1241,11 @@ function stringField(body: unknown, key: string): string | null {
 }
 
 const CORE_TEXT_MAX_CHARS = 500;
+// C0, DEL and C1 (incl. NEL U+0085), the line/paragraph separators U+2028/U+2029,
+// and the bidi controls (ALM, LRM/RLM, embeddings/overrides, isolates) that can
+// break a log line or reorder what an operator reads.
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
-const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]+/g;
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g;
 
 /** Text from Core or a proxy, for logs and reasons: control characters flattened, length capped. */
 function coreText(value: string, maxChars = CORE_TEXT_MAX_CHARS): string {
