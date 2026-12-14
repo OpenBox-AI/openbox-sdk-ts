@@ -331,6 +331,22 @@ describe("failure handling — never falls back", () => {
     }
   });
 
+  it("evaluate under the default fail_open throws on any bootstrap failure — never a fallback ALLOW", async () => {
+    const failures: Array<() => Response | never> = [
+      () => {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      },
+      () => jsonResponse(401, { reason_code: "invalid_api_key" }),
+      () => jsonResponse(503, {}),
+      () => new Response("not json", { status: 200 })
+    ];
+    for (const respond of failures) {
+      const core = fakeCore([respond]);
+      await expect(bootstrapClient(core).evaluate({ event_type: "WorkflowStarted" })).rejects.toThrow();
+      expect(core.calls.some((c) => c.url.includes("/governance/evaluate"))).toBe(false);
+    }
+  });
+
   it("reports an unreachable Core as a network error", async () => {
     const core = fakeCore([() => { throw new Error("ECONNREFUSED"); }]);
     await expect(bootstrapClient(core).validateApiKey()).rejects.toThrow(OpenBoxNetworkError);

@@ -19,7 +19,7 @@ import {
   TRANSITION_PROOF_PATH_V1,
   TRANSITION_PROOF_PATH_V2
 } from "../src/client/index.js";
-import { OpenBoxAuthError, OpenBoxConfigError } from "../src/errors/index.js";
+import { OpenBoxAuthError, OpenBoxConfigError, isCoreRefusal } from "../src/errors/index.js";
 import { OpenBoxAssertionError } from "../src/errors/assertion.js";
 import { AgentIdentity } from "../src/identity/index.js";
 import { OktaAgentIdentity } from "../src/identity/okta.js";
@@ -160,7 +160,9 @@ describe("v2 endpoint selection — no cross-version retry", () => {
       callCount += 1;
       return jsonResponse({ reason_code: "assertion_signature_invalid" }, 401);
     });
-    await expect(c.evaluate({})).rejects.toBeInstanceOf(OpenBoxAssertionError);
+    const error = await c.evaluate({}).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(OpenBoxAssertionError);
+    expect(isCoreRefusal(error) && error.httpStatus).toBe(401);
     expect(callCount).toBe(1); // no fallback/retry attempt against a v1 path
   });
 

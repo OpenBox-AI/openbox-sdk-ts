@@ -68,7 +68,8 @@ export function mapAssertionError(
   reasonCode: string | null | undefined,
   fallback = ""
 ): OpenBoxAssertionError {
-  if (reasonCode && reasonCode in ASSERTION_REASON_MESSAGES) {
+  // Own keys only: a Core code like "constructor" must not resolve to an Object.prototype member.
+  if (reasonCode && Object.hasOwn(ASSERTION_REASON_MESSAGES, reasonCode)) {
     return new OpenBoxAssertionError(ASSERTION_REASON_MESSAGES[reasonCode]!, reasonCode);
   }
   const msg =
