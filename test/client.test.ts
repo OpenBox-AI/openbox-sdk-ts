@@ -540,6 +540,10 @@ describe("a 200 that is not a verdict is a contract violation: it blocks under e
     ["an unknown verdict", { verdict: "deny" }],
     ["a padded verdict", { verdict: " block " }],
     ["a numeric verdict, no action", { verdict: 3 }],
+    ["a numeric verdict beside an allow action", { verdict: 3, action: "allow" }],
+    ["a null verdict beside a continue action", { verdict: null, action: "continue" }],
+    ["a blank verdict beside an action", { verdict: "", action: "stop" }],
+    ["an unknown verdict beside an allow action", { verdict: "deny", action: "allow" }],
     ["a status object", { status: "ok" }],
     ["an unknown action", { action: "proceed" }],
     ["a prototype name as verdict", { verdict: "constructor" }],
@@ -563,12 +567,40 @@ describe("a 200 that is not a verdict is a contract violation: it blocks under e
     const cases: [unknown, Verdict][] = [
       [{ verdict: "constrain" }, Verdict.CONSTRAIN],
       [{ verdict: "REQUIRE-APPROVAL" }, Verdict.REQUIRE_APPROVAL],
-      [{ verdict: "", action: "stop" }, Verdict.HALT],
+      [{ verdict: "block", action: "continue" }, Verdict.BLOCK],
+      [{ action: "stop" }, Verdict.HALT],
       [{ action: "continue" }, Verdict.ALLOW],
       [{ action: "request_approval" }, Verdict.REQUIRE_APPROVAL]
     ];
     for (const [body, verdict] of cases) {
       expect((await client(async () => jsonResponse(body)).evaluate({})).verdict).toBe(verdict);
+    }
+  });
+
+  it.each([
+    ["guardrails_result", "failed"],
+    ["guardrails_result", ["failed"]],
+    ["guardrails_result", 1],
+    ["guardrails", "failed"]
+  ])("an ALLOW with a non-object %s (%j) blocks: the guardrail outcome cannot be read", async (key, value) => {
+    for (const onApiError of ["fail_open", "fail_closed"]) {
+      const errors: string[] = [];
+      const c = client(async () => jsonResponse({ verdict: "allow", [key]: value }), {
+        onApiError,
+        logger: { ...silentLogger, error: (m: string) => errors.push(m) }
+      });
+      const error = await c.evaluate({}).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(GovernanceAPIError);
+      expect((error as Error).message).toContain("contract violation");
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain("guardrails result");
+    }
+  });
+
+  it("an absent, null or object guardrails result is a normal verdict", async () => {
+    for (const extra of [{}, { guardrails_result: null }, { guardrails_result: { validation_passed: true } }]) {
+      const result = await client(async () => jsonResponse({ verdict: "allow", ...extra })).evaluate({});
+      expect(result.verdict).toBe(Verdict.ALLOW);
     }
   });
 

@@ -212,7 +212,8 @@ and sends every request to `/api/v3/*` with `Authorization: Bearer <API key>` pl
   retry only once the first attempt has completed — a retry sent while it is still
   running on Core is evaluated again. Any other `4xx` is not retried: on v1/v2 it follows
   `onApiError`; on v3 it stays a contract error that throws (above). A `200` that is
-  JSON but not a known verdict is a contract violation that throws under every
+  JSON but not a known verdict (the v1.0 `action` counts only when `verdict` is
+  absent; a `guardrails_result` must be an object) is a contract violation that throws under every
   policy, and so is an empty or non-JSON `2xx`; a body that breaks off mid-read is an
   outage. Every fail-open is logged at ERROR.
 - **Approval waits** last until Core approves, rejects or expires the approval

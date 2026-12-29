@@ -43,11 +43,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   parsing was not affected (it reads a `Set`), and such a verdict name is now a
   contract violation (below).
 - A `2xx` evaluate answer that is not a verdict (`{}`, `null`, `[]`, `"ok"`, a
-  `verdict`/`action` name the SDK does not know) used to parse as a silent ALLOW, and
+  `verdict`/`action` name the SDK does not know, a `guardrails_result` that is not an
+  object) used to parse as a silent ALLOW, and
   an empty or non-JSON one followed `onApiError`. It is now a contract violation:
   logged at ERROR and thrown as `GovernanceAPIError` under every `onApiError` policy.
   A `2xx` whose body breaks off while being read is an outage (retried, then
   `onApiError`).
+- The v1.0 `action` of an evaluate answer is read only when `verdict` is absent.
+  `{"verdict": null, "action": "continue"}` or a numeric or blank `verdict` beside an
+  `action` used to take the action; it is now a contract violation, and
+  `EvaluationResult.fromDict` reads it as BLOCK.
+- An approval decision padded with whitespace (`" allow "`) is not one Core sends and
+  no longer approves: the approval stays pending.
 
 ### Changed
 

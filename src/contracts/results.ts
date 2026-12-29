@@ -160,9 +160,10 @@ export class EvaluationResult {
   }
 
   /**
-   * Parse a governance response (v1.0 + v1.1 compatible). Verdict-first with a
-   * v1.0 `action` fallback (approval action-precedence applies to
-   * `ApprovalResult` only). Unknown keys are preserved in `raw`, never an error.
+   * Parse a governance response (v1.0 + v1.1 compatible). The v1.0 `action` is
+   * read only when `verdict` is absent (approval action-precedence applies to
+   * `ApprovalResult` only); a `verdict` that is null, blank or not a string is
+   * BLOCK. Unknown keys are preserved in `raw`, never an error.
    */
   static fromDict(data: Dict): EvaluationResult {
     const result = new EvaluationResult();
@@ -172,14 +173,16 @@ export class EvaluationResult {
         ? GuardrailsResult.fromDict(asDict(guardrailsRaw))
         : null;
 
-    // An empty/blank verdict must not shadow the v1.0 `action` fallback (Python
-    // uses `or`, i.e. truthiness) — otherwise `{verdict:"", action:"stop"}` would
-    // wrongly resolve to ALLOW (a fail-open at the governance boundary).
+    // A verdict that is there but unreadable must not fall back to the `action`
+    // beside it, nor to the unknown → ALLOW leniency: either could turn a broken
+    // decision into an ALLOW.
     const verdictRaw = data["verdict"];
-    const verdictStr =
-      typeof verdictRaw === "string" && verdictRaw.trim() ? verdictRaw : undefined;
-    const actionStr = data["action"] as string | undefined;
-    result.verdict = verdictFromString(verdictStr ?? actionStr ?? "continue");
+    if (verdictRaw === undefined) {
+      result.verdict = verdictFromString((data["action"] as string | undefined) ?? "continue");
+    } else {
+      result.verdict =
+        typeof verdictRaw === "string" && verdictRaw.trim() ? verdictFromString(verdictRaw) : Verdict.BLOCK;
+    }
 
     result.reason = (data["reason"] as string | null | undefined) ?? null;
     result.policyId = (data["policy_id"] as string | null | undefined) ?? null;
@@ -245,10 +248,10 @@ export class ApprovalResult {
   expired = false;
   raw: Dict = {};
 
-  /** Strict, fail-safe decision parsing: empty/unknown → null (pending). */
+  /** Strict, fail-safe decision parsing: empty/unknown/padded → null (pending). */
   private static parseDecision(value: unknown): Verdict | null {
-    if (typeof value !== "string" || !value.trim()) return null;
-    const normalized = value.trim().toLowerCase().replace(/-/g, "_");
+    if (typeof value !== "string") return null;
+    const normalized = value.toLowerCase().replace(/-/g, "_");
     if (!APPROVAL_DECISION_VOCABULARY.has(normalized)) return null;
     return verdictFromString(normalized);
   }

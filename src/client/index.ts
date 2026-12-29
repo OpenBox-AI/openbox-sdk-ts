@@ -701,8 +701,8 @@ export class OpenBoxClient {
    * - other 4xx → not retried; v1/v2 follow `onApiError`, v3 throws a
    *   contract error (408/429 follow `onApiError` on every version);
    * - a 2xx that is not a verdict (`{}`, `null`, `[]`, an unknown verdict
-   *   name, a body that is not JSON) → a contract violation: throws under
-   *   every policy. A 2xx whose body breaks off while being read is an outage.
+   *   name, a body that is not JSON, a `guardrails_result` that is not an
+   *   object) → a contract violation: throws under every policy. A 2xx whose body breaks off while being read is an outage.
    * Every fail-open is logged at ERROR. On v3, a workload-acquisition failure
    * throws before any request and a redirect is refused (thrown).
    */
@@ -801,22 +801,23 @@ export class OpenBoxClient {
     if (response.status >= 400) {
       return this.networkFailure(`Governance API error: ${httpDetail(response.status, body)}`, payload);
     }
-    if (!isVerdictBody(body)) {
+    const problem = verdictBodyProblem(body);
+    if (problem !== null) {
       // Not Core's verdict (a proxy page, a followed redirect, an empty body, a
       // verdict name this SDK does not know); parsed lenient it would be a
       // silent ALLOW. Block whatever onApiError says, never fail open.
       const shape = body === undefined ? `not JSON: ${coreText(text ?? "", 200)}` : coreText(JSON.stringify(body), 200);
       this.logger.error(
-        `OpenBox evaluate answered HTTP ${response.status} without a known verdict (${shape}); ` +
+        `OpenBox evaluate answered HTTP ${response.status} ${problem} (${shape}); ` +
           "contract violation, blocking regardless of onApiError."
       );
       throw new GovernanceAPIError(
-        `OpenBox Core answered evaluate with HTTP ${response.status} but no known verdict (${shape}). This is ` +
+        `OpenBox Core answered evaluate with HTTP ${response.status} ${problem} (${shape}). This is ` +
           "a contract violation, not an outage, so it blocks under every onApiError policy; check that apiUrl " +
           "points at OpenBox Core and that the SDK and Core versions are compatible."
       );
     }
-    const result = EvaluationResult.fromDict(body);
+    const result = EvaluationResult.fromDict(body as Dict);
     if (verdictShouldStop(result.verdict)) {
       this.logger.info(`Governance blocked: ${result.reason} (policy: ${result.policyId})`);
     }
@@ -1329,15 +1330,26 @@ const KNOWN_DECISIONS = new Set([
 ]);
 
 /**
- * True when `body` is a verdict `EvaluationResult.fromDict` reads as Core meant
- * it: a JSON object whose decision (a non-blank `verdict`, else `action`) is a
- * known name. Anything else would parse lenient as ALLOW.
+ * Why `body` is not a verdict `EvaluationResult.fromDict` reads as Core meant
+ * it, or null when it is one: a JSON object whose decision is a known name.
+ * The decision is `verdict`; the v1.0 `action` counts only when the `verdict`
+ * key is absent (a Core older than `verdict`), so a broken verdict is never
+ * replaced by the action beside it. A guardrails result that is not an object
+ * hides whether validation passed, so it is refused too.
  */
-function isVerdictBody(body: unknown): body is Dict {
-  if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
-  const verdict = (body as Dict)["verdict"];
-  const decision = typeof verdict === "string" && verdict.trim() ? verdict : (body as Dict)["action"];
-  return typeof decision === "string" && KNOWN_DECISIONS.has(decision.toLowerCase().replace(/-/g, "_"));
+function verdictBodyProblem(body: unknown): string | null {
+  const unknownVerdict = "without a known verdict";
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return unknownVerdict;
+  const dict = body as Dict;
+  const decision = "verdict" in dict ? dict["verdict"] : dict["action"];
+  if (typeof decision !== "string" || !KNOWN_DECISIONS.has(decision.toLowerCase().replace(/-/g, "_"))) {
+    return unknownVerdict;
+  }
+  const guardrails = dict["guardrails_result"] ?? dict["guardrails"] ?? null;
+  if (guardrails !== null && (typeof guardrails !== "object" || Array.isArray(guardrails))) {
+    return "with a malformed guardrails result";
+  }
+  return null;
 }
 
 /** `HTTP <status>` plus Core's `message`, for logs and fallback reasons. */
