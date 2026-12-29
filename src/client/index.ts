@@ -707,6 +707,10 @@ export class OpenBoxClient {
    * throws before any request and a redirect is refused (thrown).
    */
   async evaluate(payload: JsonValue): Promise<EvaluationResult> {
+    // One event for every attempt, taken before the first await: the caller may
+    // change its object while identity setup or a backoff runs, and Core answers
+    // a different body under a used key with 409 instead of the stored verdict.
+    const event = jsonSnapshot(payload);
     // One key for every attempt: once attempt 1 has completed, Core replays its
     // verdict for the same key instead of evaluating again. A retry sent while
     // attempt 1 is still running on Core is NOT deduplicated, but it is metered
@@ -717,7 +721,7 @@ export class OpenBoxClient {
     for (let attempt = 1; ; attempt += 1) {
       // Re-prepared per attempt: a fresh signature/nonce (a replayed nonce is
       // rejected), same body bytes. A credential failure here throws.
-      const prepared = await this.prepared("evaluate", payload);
+      const prepared = await this.prepared("evaluate", event);
       prepared.headers[IDEMPOTENCY_KEY_HEADER] = idempotencyKey;
       prepared.headers[REQUEST_ID_HEADER] = idempotencyKey;
       // The first request gets the whole timeout whatever identity setup took
@@ -725,14 +729,14 @@ export class OpenBoxClient {
       // what is left of the budget. AbortSignal.timeout takes an integer.
       const attemptTimeoutMs =
         attempt === 1 ? this.timeoutMs : Math.max(1, Math.floor(deadline - performance.now()));
-      const outcome = await this.evaluateAttempt(prepared, payload, attemptTimeoutMs);
+      const outcome = await this.evaluateAttempt(prepared, event, attemptTimeoutMs);
       if (typeof outcome !== "string") return outcome;
       const outage = outcome;
       const backoffMs = EVALUATE_RETRY_BASE_MS * 2 ** (attempt - 1);
       // Retry only when the retry would get at least as long as the wait before
       // it; a request sent with a few ms left is doomed and may still bill.
       if (attempt >= EVALUATE_MAX_ATTEMPTS || deadline - performance.now() <= 2 * backoffMs) {
-        return this.networkFailure(attempt > 1 ? `${outage} (after ${attempt} attempts)` : outage, payload);
+        return this.networkFailure(attempt > 1 ? `${outage} (after ${attempt} attempts)` : outage, event);
       }
       this.logger.warn(`${outage}; retry ${attempt + 1}/${EVALUATE_MAX_ATTEMPTS} in ${backoffMs}ms`);
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
@@ -1231,6 +1235,12 @@ function errorName(e: unknown): string {
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** A private copy of `payload` that serializes to the same bytes (a body-less payload becomes `null`). */
+function jsonSnapshot(payload: JsonValue): JsonValue {
+  const json = JSON.stringify(payload) as string | undefined;
+  return json === undefined ? null : (JSON.parse(json) as JsonValue);
 }
 
 const REFUSAL_STATUSES = new Set([401, 402, 403]);

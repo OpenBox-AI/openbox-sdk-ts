@@ -89,6 +89,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   evaluation. Core meters an evaluation per `X-Request-ID` and invents one per
   request when it is absent, so before this a retry sent while the first attempt was
   still running was billed (and counted against the free-tier cap) a second time.
+- Every attempt sends the same body bytes: the event is copied when `evaluate` is
+  called, so a change the caller makes to its object during identity setup or a
+  backoff reaches neither a retry nor the `fail_closed_destructive` check. v1 and v2
+  still sign each attempt anew.
 - Every attempt carries the same `Idempotency-Key` header. Once the first attempt has
   completed on Core, a retry with that key gets the stored verdict back instead of a
   second evaluation. **A retry sent while the first attempt is still running on Core
