@@ -45,10 +45,14 @@ describe("EvaluationResult.fromDict — lenient", () => {
     expect(EvaluationResult.fromDict({}).verdict).toBe(Verdict.ALLOW);
   });
 
-  it("an empty/blank verdict does not shadow the action fallback (no fail-open)", () => {
-    expect(EvaluationResult.fromDict({ verdict: "", action: "stop" }).verdict).toBe(Verdict.HALT);
-    expect(EvaluationResult.fromDict({ verdict: "   " }).verdict).toBe(Verdict.ALLOW);
-  });
+  it.each([null, 3, "", "   ", {}, true])(
+    "a present but invalid verdict (%j) reads as BLOCK and never as the action beside it",
+    (verdict) => {
+      for (const action of ["continue", "allow", "stop", undefined]) {
+        expect(EvaluationResult.fromDict({ verdict, action }).verdict).toBe(Verdict.BLOCK);
+      }
+    }
+  );
 
   it("guardrails ≡ guardrailsResult (same object)", () => {
     const r = EvaluationResult.fromDict({
@@ -70,6 +74,14 @@ describe("EvaluationResult.fromDict — lenient", () => {
 });
 
 describe("ApprovalResult.fromDict — STRICT", () => {
+  it.each([" allow ", "allow ", "\tcontinue", "allow\n"])("a padded decision (%j) is not one Core sends: still pending", (value) => {
+    for (const body of [{ action: value }, { verdict: value }, { action: value, verdict: "allow" }]) {
+      const result = ApprovalResult.fromDict(body);
+      expect(result.allowShaped).toBe(false);
+      expect(result.isPending()).toBe(true);
+    }
+  });
+
   it("unknown/empty decision → null (pending), never auto-ALLOW", () => {
     expect(ApprovalResult.fromDict({}).verdict).toBeNull();
     expect(ApprovalResult.fromDict({ verdict: "mystery" }).verdict).toBeNull();

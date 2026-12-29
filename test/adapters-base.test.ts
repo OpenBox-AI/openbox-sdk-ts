@@ -191,6 +191,21 @@ describe("CoreAdapter.handleApproval — with a poller configured", () => {
     );
   });
 
+  it("bounds the wait by the verdict's approval_expiration_time: expiry passes with polls failing -> ApprovalExpiredError", async () => {
+    const poller = new ApprovalPoller(fakeClient(() => Promise.resolve(null)), {
+      pollIntervalMs: 2,
+      fallbackMaxWaitMs: 1,
+      maxConsecutiveFailures: 1000
+    });
+    const adapter = new CoreAdapter({ approvalPoller: poller });
+    const verdict = requireApproval({
+      approvalExpirationTime: new Date(Date.now() + 20).toISOString()
+    });
+    await expect(adapter.handleApproval(verdict, POLL_CTX)).rejects.toBeInstanceOf(
+      ApprovalExpiredError
+    );
+  });
+
   it("polls with the IDs from the passed context — NOT result.raw (Core omits them)", async () => {
     const seen: [string, string, string][] = [];
     const poller = new ApprovalPoller(idRecordingClient(seen), { pollIntervalMs: 1 });

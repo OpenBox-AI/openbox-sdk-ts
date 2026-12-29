@@ -6,7 +6,7 @@
  * cross-SDK error handling stays consistent.
  */
 
-import { verdictFromString, type Verdict } from "../contracts/results.js";
+import { Verdict, verdictFromString } from "../contracts/results.js";
 
 /** Base class for all OpenBox SDK errors. */
 export class OpenBoxError extends Error {
@@ -96,7 +96,8 @@ export function mapSigningError(
   reasonCode: string | null | undefined,
   fallback = ""
 ): OpenBoxSigningError {
-  if (reasonCode && reasonCode in SIGNING_REASON_MESSAGES) {
+  // Own keys only: a Core code like "constructor" must not resolve to an Object.prototype member.
+  if (reasonCode && Object.hasOwn(SIGNING_REASON_MESSAGES, reasonCode)) {
     return new OpenBoxSigningError(SIGNING_REASON_MESSAGES[reasonCode]!, reasonCode);
   }
   const msg =
@@ -126,13 +127,87 @@ export class GovernanceBlockedError extends OpenBoxError {
 }
 
 /**
+ * Core's refusal contract (HTTP 401, 402 or 403, or any body with
+ * `refusal: true` — e.g. `AUTH_REJECTED`, `EVALUATION_CAP_REACHED`,
+ * `LICENSE_INVALID`). A refusal is not an outage: it always blocks, is never
+ * retried, and `onApiError` does not apply. These fields ride on the error it
+ * throws:
+ * - 401/403: the auth/API error class the SDK always threw for them
+ *   (`GovernanceAPIError`, `OpenBoxSigningError`, `OpenBoxAssertionError`,
+ *   `OpenBoxWorkloadAuthError`), so callers that fail closed by class keep
+ *   working;
+ * - 402, or `refusal: true` on any other status: `GovernanceRefusalError`.
+ */
+export interface CoreRefusalDetails {
+  readonly httpStatus: number;
+  readonly refusalReason: string | null;
+  /** Core's `upgrade_url`, only when it is an http(s) URL. */
+  readonly upgradeUrl: string | null;
+  /** Core's `message` (at most 500 characters), or `HTTP <status>` when the body had none. */
+  readonly coreMessage: string;
+}
+
+/** True for an error thrown on a Core refusal (either form above). */
+export function isCoreRefusal(error: unknown): error is OpenBoxError & CoreRefusalDetails {
+  return error instanceof OpenBoxError && "refusalReason" in error && "coreMessage" in error;
+}
+
+/** Raised when the governance API fails and policy is fail_closed. */
+export class GovernanceAPIError extends OpenBoxError {}
+
+/**
+ * Raised when OpenBox Core refuses a governance request with HTTP 402, or with
+ * `refusal: true` on a status other than 401/403 (see `CoreRefusalDetails`).
+ * The verdict is HALT because the same request is refused again until
+ * something outside the SDK changes (a plan, a licence).
+ *
+ * It is a `GovernanceAPIError` because that is a class 2.x wrappers already
+ * rethrow at their gates; an error class they do not know reads as an outage
+ * there, and under fail_open the refused operation would run. It has the
+ * fields of `GovernanceBlockedError`, and `extractGovernanceError` finds it.
+ *
+ * `reason` carries Core's `message`; `url` (= `upgradeUrl`) carries Core's
+ * `upgrade_url` when present.
+ */
+export class GovernanceRefusalError extends GovernanceAPIError implements CoreRefusalDetails {
+  readonly verdict: Verdict = Verdict.HALT;
+  readonly reason: string;
+  readonly url: string;
+  readonly httpStatus: number;
+  readonly refusalReason: string | null;
+  readonly upgradeUrl: string | null;
+  readonly coreMessage: string;
+
+  constructor(
+    message: string,
+    options: {
+      httpStatus: number;
+      refusalReason?: string | null;
+      upgradeUrl?: string | null;
+      cause?: unknown;
+    }
+  ) {
+    const refusalReason = options.refusalReason ?? null;
+    const upgradeUrl = options.upgradeUrl ?? null;
+    const detail = refusalReason ? `HTTP ${options.httpStatus}, ${refusalReason}` : `HTTP ${options.httpStatus}`;
+    const reason =
+      `OpenBox Core refused the request (${detail}): ${message}` + (upgradeUrl ? ` Upgrade: ${upgradeUrl}` : "");
+    super(`Governance ${Verdict.HALT}: ${reason}`);
+    this.reason = reason;
+    this.url = upgradeUrl ?? "";
+    this.httpStatus = options.httpStatus;
+    this.refusalReason = refusalReason;
+    this.upgradeUrl = upgradeUrl;
+    this.coreMessage = message;
+    if (options.cause !== undefined) this.cause = options.cause;
+  }
+}
+
+/**
  * Raised when governance halts execution (HALT verdict) — the framework adapter
  * decides how to stop future work.
  */
 export class GovernanceHaltError extends OpenBoxError {}
-
-/** Raised when the governance API fails and policy is fail_closed. */
-export class GovernanceAPIError extends OpenBoxError {}
 
 /** Raised when guardrails `validation_passed` is false. */
 export class GuardrailsValidationError extends OpenBoxError {
@@ -151,20 +226,33 @@ export class ApprovalExpiredError extends OpenBoxError {}
 /** Raised when a HITL approval is explicitly rejected by a human. */
 export class ApprovalRejectedError extends OpenBoxError {}
 
-/** Raised when HITL polling exceeds the configured max wait time. */
+/**
+ * Raised when the SDK stops waiting for a HITL approval on its own: the
+ * client-side wait limit ran out (`maxWaitMs` set) or Core could not be reached
+ * for the status (`maxWaitMs` null). The approval itself was NOT decided or
+ * expired by Core and may still be pending on the platform. Fail closed: the
+ * operation did not run.
+ */
 export class ApprovalTimeoutError extends OpenBoxError {
   readonly maxWaitMs: number | null;
 
   constructor(maxWaitMs: number | null = null) {
     super(
-      maxWaitMs ? `Approval polling timed out after ${maxWaitMs}ms` : "Approval polling timed out"
+      maxWaitMs !== null
+        ? `Approval wait timed out after ${maxWaitMs}ms (the client-side wait limit): the approval ` +
+            "is still pending on the OpenBox platform, not approved, rejected or expired. Failing " +
+            "closed — the operation did not run."
+        : "Approval wait timed out: the approval status could not be read from OpenBox Core " +
+            "(repeated poll failures) and the approval may still be pending on the platform. " +
+            "Failing closed — the operation did not run."
     );
     this.maxWaitMs = maxWaitMs;
   }
 }
 
 /**
- * Walk an error's `cause` chain to find a wrapped `GovernanceBlockedError`.
+ * Walk an error's `cause` chain to find a wrapped `GovernanceBlockedError`
+ * (or a `GovernanceRefusalError`, which has the same fields).
  * Frameworks and client libraries often wrap errors; this recovers the original
  * for verdict inspection. Cycle-safe.
  */
@@ -173,7 +261,7 @@ export function extractGovernanceError(exc: unknown): GovernanceBlockedError | n
   let current: unknown = exc;
   while (current !== null && current !== undefined && !seen.has(current)) {
     seen.add(current);
-    if (current instanceof GovernanceBlockedError) return current;
+    if (current instanceof GovernanceBlockedError || current instanceof GovernanceRefusalError) return current;
     const next =
       current instanceof Error
         ? (current.cause ?? (current as { context?: unknown }).context)

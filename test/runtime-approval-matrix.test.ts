@@ -7,6 +7,7 @@ import { OpenBoxConfig } from "../src/config/index.js";
 import { APPROVAL_SCENARIOS, FakeAdapter, FakeCore } from "../src/conformance/index.js";
 import { ContextStore } from "../src/context/index.js";
 import { ActivityContext } from "../src/contracts/context.js";
+import { activityStarted } from "../src/contracts/event-factories.js";
 import { Verdict } from "../src/contracts/results.js";
 import { ApprovalExpiredError, ApprovalRejectedError, ApprovalTimeoutError } from "../src/errors/index.js";
 import { OpenBoxRuntime } from "../src/runtime/index.js";
@@ -168,5 +169,67 @@ describe("Approval matrix — data-driven via APPROVAL_SCENARIOS through the ful
     } else {
       await expect(promise).rejects.toBeInstanceOf(ApprovalExpiredError);
     }
+  });
+});
+
+describe("a caller cancels one approval wait (per-call AbortSignal through runtime -> adapter -> poller)", () => {
+  // Core says REQUIRE_APPROVAL with an expiry a day away and every poll stays
+  // pending: without the caller's signal this wait would last the whole day.
+  function pendingForADay() {
+    const expiry = new Date(Date.now() + 86_400_000).toISOString();
+    let polls = 0;
+    const fetchImpl = (async (url: string | URL | Request) => {
+      const path = new URL(url instanceof Request ? url.url : url).pathname;
+      if (path.endsWith("/governance/approval")) {
+        polls += 1;
+        return new Response(JSON.stringify({ action: "require_approval", approval_expiration_time: expiry }));
+      }
+      return new Response(JSON.stringify({ verdict: "require_approval", approval_expiration_time: expiry }));
+    }) as typeof fetch;
+    const config = OpenBoxConfig.resolve({ apiUrl: "https://core.test", apiKey: "obx_test_approval" });
+    const client = new OpenBoxClient(config.apiUrl, config.apiKey, { fetchImpl, logger: silentLogger });
+    const contextStore = new ContextStore();
+    const runtime = new OpenBoxRuntime(config, {
+      client,
+      adapter: new CoreAdapter({ approvalPoller: new ApprovalPoller(client, { pollIntervalMs: 1000 }) }),
+      contextStore,
+      logger: silentLogger
+    });
+    return { runtime, contextStore, polls: () => polls };
+  }
+
+  async function cancelSoon(controller: AbortController): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort();
+  }
+
+  it("preflight({ signal }): the abort ends the wait at once, failing safe", async () => {
+    const { runtime, contextStore, polls } = pendingForADay();
+    const controller = new AbortController();
+    const wait = contextStore.activityScope(BOUND_CTX, () =>
+      runtime.preflight({ spans: [STARTED_SPAN], signal: controller.signal })
+    );
+    const started = performance.now();
+    await cancelSoon(controller);
+    await expect(wait).rejects.toBeInstanceOf(ApprovalRejectedError);
+    expect(performance.now() - started).toBeLessThan(500); // not the 1 s poll interval, not the day
+    expect(polls()).toBe(1);
+  });
+
+  it("evaluateLifecycle(event, { signal }): the abort ends the wait at once, failing safe", async () => {
+    const { runtime } = pendingForADay();
+    const controller = new AbortController();
+    const event = activityStarted({
+      workflowId: "wf-1",
+      runId: "run-1",
+      workflowType: "OrderWorkflow",
+      activityId: "act-1",
+      activityType: "charge"
+    });
+    const wait = runtime.evaluateLifecycle(event, { signal: controller.signal });
+    const started = performance.now();
+    await cancelSoon(controller);
+    await expect(wait).rejects.toBeInstanceOf(ApprovalRejectedError);
+    expect(performance.now() - started).toBeLessThan(500);
   });
 });

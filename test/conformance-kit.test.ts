@@ -89,7 +89,7 @@ describe("FakeCore — request capture", () => {
   });
 
   it("scripts a network error via queueEvaluate", async () => {
-    const fakeCore = new FakeCore().queueEvaluate({ networkError: "ECONNREFUSED" });
+    const fakeCore = new FakeCore().queueEvaluate(...[1, 2, 3].map(() => ({ networkError: "ECONNREFUSED" }))); // outlasts the outage retries
     const client = new OpenBoxClient("https://core.test", "obx_test_x", {
       fetchImpl: fakeCore.fetchImpl,
       onApiError: "fail_closed"

@@ -71,7 +71,7 @@ export class HookEvaluator {
     if (verdictRequiresApproval(result.verdict)) {
       // Core's evaluate response omits the workflow/run/activity IDs, so hand
       // the bound context (which carries all three) for the approval poll.
-      await this.deps.adapter.handleApproval(result, bound.ctx);
+      await this.deps.adapter.handleApproval(result, bound.ctx, input.signal);
     }
     return result;
   }
