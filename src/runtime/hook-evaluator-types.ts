@@ -14,7 +14,6 @@ import type { SpanRecord } from "../contracts/otel-spans.js";
 import {
   ContractError,
   GovernanceAPIError,
-  GovernanceRefusalError,
   OpenBoxAuthError
 } from "../errors/index.js";
 import type { BuildEvaluatePayloadResult } from "../wire/evaluate-payload.js";
@@ -58,13 +57,13 @@ export interface BoundHookContext {
  * an auth/signing error for a persistent 401/403 (see errors/index.ts) —
  * every preflight-stopping condition must go through the same adapter seam.
  * A Core refusal is one of them: a 401/403 arrives as `OpenBoxAuthError` /
- * `GovernanceAPIError`, a 402 or `refusal: true` as `GovernanceRefusalError`.
+ * `GovernanceAPIError`, a 402 or `refusal: true` as `GovernanceRefusalError`
+ * (a `GovernanceAPIError`).
  */
 export function isFailClosedCondition(error: unknown): boolean {
   return (
     error instanceof ContractError ||
     error instanceof GovernanceAPIError ||
-    error instanceof GovernanceRefusalError ||
     error instanceof OpenBoxAuthError
   );
 }

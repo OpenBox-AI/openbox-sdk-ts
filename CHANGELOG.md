@@ -56,8 +56,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
     such as published `@openbox-ai/openbox-mastra-sdk` 2.0.0, keep blocking. The
     fields are added to that error.
   - 402, or `refusal: true` on any other status (including `200` and `5xx`), throws
-    the new `GovernanceRefusalError` (a `GovernanceBlockedError` with verdict HALT).
-    A 402 under `fail_open` used to fail open on v1/v2.
+    the new `GovernanceRefusalError`: a `GovernanceAPIError`, so those same wrappers
+    block on it too, with the fields of a HALT `GovernanceBlockedError` (`verdict`,
+    `reason`, `url`; `extractGovernanceError` finds it). A 402 under `fail_open` used
+    to fail open on v1/v2.
   The body is parsed leniently: a missing or non-JSON body still refuses on the
   status. Core's text is capped at 500 characters with control characters (C0, C1,
   Unicode line/paragraph separators and bidi controls) flattened,

@@ -196,7 +196,8 @@ and sends every request to `/api/v3/*` with `Authorization: Bearer <API key>` pl
   says. A `401`/`403` throws the auth error class it always did (`GovernanceAPIError`,
   `OpenBoxSigningError`, `OpenBoxAssertionError`, or on v3 `OpenBoxWorkloadAuthError`
   with `stage: "runtime"`); a `402` or
-  `refusal: true` on any other status throws `GovernanceRefusalError`. Both carry
+  `refusal: true` on any other status throws `GovernanceRefusalError` (a
+  `GovernanceAPIError`). Both carry
   Core's `coreMessage`, `refusalReason`, `httpStatus` and `upgradeUrl`
   (`isCoreRefusal(error)`). An outage — timeout, network error, `5xx` — on evaluate
   is retried (at most 3 attempts, exponential backoff) and then follows
