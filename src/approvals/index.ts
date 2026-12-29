@@ -21,7 +21,10 @@
  * - Core's expiry passed with no terminal answer (poll failing, or the poll
  *   omitted the time) → return an `expired` ApprovalResult
  * - client limit hit    → throw ApprovalTimeoutError (the approval is STILL
- *   pending on the platform; fail closed — the operation does not run)
+ *   pending on the platform; fail closed — the operation does not run). The
+ *   limit cuts short a sleep or a poll in flight, and like a cancel it wins
+ *   over a decision that arrives after it. Core's expiry does not: a decision
+ *   Core still returns after it is accepted while the client limit is open
  * - poll failure (null) → still pending; keep polling
  */
 
@@ -33,7 +36,8 @@ export interface ApprovalPollerOptions {
   pollIntervalMs?: number;
   /**
    * Caller-set client-side wait limit. When reached while Core still reports
-   * the approval pending, the wait throws `ApprovalTimeoutError` (fail closed).
+   * the approval pending, the wait throws `ApprovalTimeoutError` (fail closed);
+   * no decision is accepted after it (`0` accepts none).
    * `null`/unset = no caller limit: wait for Core's decision or expiry, which
    * has no upper bound — this is the only absolute ceiling.
    */
@@ -41,7 +45,8 @@ export interface ApprovalPollerOptions {
   /**
    * Limit applied only when `maxWaitMs` is unset AND Core reported no
    * `approval_expiration_time`, so an approval with no known lifetime cannot
-   * hang the caller forever. `null`/unset = none.
+   * hang the caller forever. An expiry reported by a poll that answers within
+   * the limit lifts it. `null`/unset = none.
    */
   fallbackMaxWaitMs?: number | null;
   backoffMultiplier?: number; // 1.0 = constant interval
@@ -80,6 +85,14 @@ function sleep(ms: number, abortSignal?: AbortSignal): Promise<void> {
     }, ms);
     abortSignal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+/** The longest delay a Node timer holds; a larger one fires after 1 ms. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Whole ms left of `limitMs` counted from `startedAt` (never negative, always a valid timer delay). */
+function remainingMs(limitMs: number, startedAt: number): number {
+  return Math.min(Math.max(0, Math.ceil(startedAt + limitMs - performance.now())), MAX_TIMER_MS);
 }
 
 export class ApprovalPoller {
@@ -128,10 +141,16 @@ export class ApprovalPoller {
     );
   }
 
-  /** Convert an abort-caused rejection to the fail-safe error; rethrow anything else unchanged. */
-  private static rejectIfAborted(error: unknown, abortSignal: AbortSignal | undefined): never {
+  /** Throw when the wait was cancelled or `limitMs` has run out; a cancel is reported first. */
+  private static assertStillWaiting(
+    abortSignal: AbortSignal | undefined,
+    limitMs: number | null,
+    startedAt: number
+  ): void {
     if (abortSignal?.aborted) throw ApprovalPoller.abortRejection();
-    throw error;
+    if (limitMs !== null && performance.now() - startedAt >= limitMs) {
+      throw new ApprovalTimeoutError(Math.round(limitMs));
+    }
   }
 
   /**
@@ -154,8 +173,12 @@ export class ApprovalPoller {
     let attempt = 0;
     let consecutiveFailures = 0;
     for (;;) {
-      if (abortSignal?.aborted) throw ApprovalPoller.abortRejection();
-      const result = await this.pollOnce(workflowId, runId, activityId, abortSignal);
+      const limitMs = this.limitMs(expiresAtMs);
+      ApprovalPoller.assertStillWaiting(abortSignal, limitMs, startedAt);
+      const result = await this.pollOnce([workflowId, runId, activityId], abortSignal, limitMs, startedAt);
+      // Again before the answer counts: one that came back after a cancel or
+      // after the limit this poll ran under must not let the operation run.
+      ApprovalPoller.assertStillWaiting(abortSignal, limitMs, startedAt);
       if (ApprovalPoller.isTerminal(result)) return result as ApprovalResult;
       expiresAtMs = parseApprovalExpiration(result?.approvalExpirationTime) ?? expiresAtMs;
       // Core's own deadline passed but no poll said so (polls failing, or the
@@ -164,38 +187,53 @@ export class ApprovalPoller {
         return ApprovalResult.fromDict({ ...(result?.raw ?? {}), expired: true });
       }
       consecutiveFailures = result === null ? consecutiveFailures + 1 : 0;
-      this.throwIfClientLimitReached(consecutiveFailures, expiresAtMs, startedAt);
-      try {
-        await sleep(this.nextInterval(attempt), abortSignal);
-      } catch (error) {
-        ApprovalPoller.rejectIfAborted(error, abortSignal);
-      }
+      if (consecutiveFailures >= this.maxConsecutiveFailures) throw new ApprovalTimeoutError();
+      // The limit is read again: this poll may have reported the expiry that
+      // lifts the fallback one.
+      await this.pause(attempt, abortSignal, this.limitMs(expiresAtMs), startedAt);
       attempt += 1;
     }
   }
 
-  /** One poll; `null` is a failed poll (retried). An abort fails safe; other errors propagate. */
-  private async pollOnce(
-    workflowId: string,
-    runId: string,
-    activityId: string,
-    abortSignal: AbortSignal | undefined
-  ): Promise<ApprovalResult | null> {
+  /** Sleep until the next poll is due, but not past `limitMs`. An abort fails safe. */
+  private async pause(
+    attempt: number,
+    abortSignal: AbortSignal | undefined,
+    limitMs: number | null,
+    startedAt: number
+  ): Promise<void> {
+    const interval = this.nextInterval(attempt);
     try {
-      return await this.client.pollApproval(workflowId, runId, activityId, abortSignal);
+      await sleep(limitMs === null ? interval : Math.min(interval, remainingMs(limitMs, startedAt)), abortSignal);
     } catch (error) {
-      ApprovalPoller.rejectIfAborted(error, abortSignal);
+      if (abortSignal?.aborted) throw ApprovalPoller.abortRejection();
+      throw error;
     }
   }
 
-  /** Throw `ApprovalTimeoutError` once polls keep failing or the client-side wait limit has run out. */
-  private throwIfClientLimitReached(consecutiveFailures: number, expiresAtMs: number | null, startedAt: number): void {
-    if (consecutiveFailures >= this.maxConsecutiveFailures) {
-      throw new ApprovalTimeoutError();
-    }
-    const limitMs = this.limitMs(expiresAtMs);
-    if (limitMs !== null && performance.now() - startedAt >= limitMs) {
-      throw new ApprovalTimeoutError(Math.round(limitMs));
+  /**
+   * One poll, aborted when `limitMs` runs out; `null` is a failed poll
+   * (retried). A cancel and the limit throw their own errors; others propagate.
+   */
+  private async pollOnce(
+    ids: readonly [workflowId: string, runId: string, activityId: string],
+    abortSignal: AbortSignal | undefined,
+    limitMs: number | null,
+    startedAt: number
+  ): Promise<ApprovalResult | null> {
+    // Not AbortSignal.timeout: each poll would leave a timer behind until the limit.
+    const limit = new AbortController();
+    const timer =
+      limitMs === null ? undefined : setTimeout(() => { limit.abort(); }, remainingMs(limitMs, startedAt));
+    try {
+      const signal = abortSignal ? AbortSignal.any([abortSignal, limit.signal]) : limit.signal;
+      return await this.client.pollApproval(...ids, signal);
+    } catch (error) {
+      if (abortSignal?.aborted) throw ApprovalPoller.abortRejection();
+      if (limitMs !== null && limit.signal.aborted) throw new ApprovalTimeoutError(Math.round(limitMs));
+      throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

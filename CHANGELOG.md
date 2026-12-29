@@ -23,6 +23,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - New `ApprovalPollerOptions.fallbackMaxWaitMs`: a limit used only when no
   `maxWaitMs` is set and Core reported no expiry. `maxWaitMs` keeps its meaning: a
   caller-set client limit that wins over the expiry.
+- The client limit in force and a cancel now also win over a late decision: the limit
+  shortens the sleep and aborts a poll in flight, and both are checked again before a
+  decision is accepted. An ALLOW that came back after them used to run the operation;
+  the wait now throws `ApprovalTimeoutError` / `ApprovalRejectedError`, and
+  `maxWaitMs: 0` accepts no decision. A decision that Core returns after the approval's
+  own expiry, while the caller is still within its limit, is accepted as before.
 - A caller can cancel one approval wait: new optional `signal` on
   `ApprovalPoller.waitForDecision` (5th argument), `FrameworkAdapter.handleApproval` /
   `CoreAdapter.handleApproval` (3rd argument), `OpenBoxRuntime.evaluateLifecycle`
