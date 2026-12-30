@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { OpenBoxClient } from "../src/client/index.js";
-import { OpenBoxConfig } from "../src/config/index.js";
+import { OpenBoxConfig, defaultInstrumentationConfig } from "../src/config/index.js";
 import { FakeAdapter, FakeCore } from "../src/conformance/index.js";
 import { ContextStore } from "../src/context/index.js";
 import { ActivityContext } from "../src/contracts/context.js";
@@ -217,7 +217,11 @@ describe("through the governed fetch", () => {
     globalThis.fetch = realFetch;
   });
 
-  function setUp(generationStatus: number, onLookup?: () => Promise<void>) {
+  function setUp(
+    generationStatus: number,
+    onLookup?: () => Promise<void>,
+    configInput: Parameters<typeof OpenBoxConfig.resolve>[0] = {}
+  ) {
     const lookups: string[] = [];
     globalThis.fetch = async (input: Parameters<typeof fetch>[0]) => {
       const url = input instanceof Request ? input.url : input.toString();
@@ -229,7 +233,7 @@ describe("through the governed fetch", () => {
       return new Response(RESPONSE_BODY, { status: 200, headers: { "content-type": "application/json" } });
     };
     const fakeCore = new FakeCore();
-    const config = OpenBoxConfig.resolve({ apiUrl: "https://core.test", apiKey: "obx_test_prov" });
+    const config = OpenBoxConfig.resolve({ apiUrl: "https://core.test", apiKey: "obx_test_prov", ...configInput });
     const client = new OpenBoxClient(config.apiUrl, config.apiKey, { fetchImpl: fakeCore.fetchImpl, logger: silentLogger });
     const contextStore = new ContextStore();
     const runtime = new OpenBoxRuntime(config, { client, adapter: new FakeAdapter(), contextStore, logger: silentLogger });
@@ -308,6 +312,18 @@ describe("through the governed fetch", () => {
     });
     await drainOpenRouterProvenance();
     expect(provenanceSpans(fakeCore)).toEqual([]);
+    handle.restore();
+  });
+
+  it("looks nothing up when completed telemetry is off", async () => {
+    const { contextStore, handle, lookups } = setUp(200, undefined, {
+      instrumentation: { ...defaultInstrumentationConfig(), completedTelemetryEnabled: false }
+    });
+    await contextStore.activityScope(ctx("run-quiet"), async () => {
+      await (await callModel()).text();
+    });
+    expect(pendingOpenRouterProvenanceCount()).toBe(0);
+    expect(lookups).toEqual([]);
     handle.restore();
   });
 

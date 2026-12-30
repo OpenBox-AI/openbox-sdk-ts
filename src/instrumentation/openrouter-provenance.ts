@@ -477,6 +477,8 @@ export function scheduleOpenRouterProvenance(
   let send: (span: SpanRecord) => Promise<unknown>;
   if (options.runtime !== undefined) {
     const runtime = options.runtime;
+    // `runtime.completed` would drop the span, so do not look anything up.
+    if (!runtime.config.instrumentation.completedTelemetryEnabled) return;
     const context = runtime.contextStore.currentActivityContext();
     if (context === null || !context.activityId || !context.activityType) return;
     session = { workflowId: context.workflowId, runId: context.runId };
