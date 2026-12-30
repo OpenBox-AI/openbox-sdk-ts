@@ -50,6 +50,8 @@ const ATTEMPT_TIMEOUT_MS = 4_000;
 export const LOOKUP_BUDGET_MS = 12_000;
 /** A closing event waits this long for its session: the budget plus time to send the span. */
 export const DRAIN_TIMEOUT_MS = LOOKUP_BUDGET_MS + 5_000;
+/** The date OpenRouter appends to the model it served. */
+const SNAPSHOT_SUFFIX = /^-\d{4}(-\d{2}-\d{2})?$/;
 const GENERATION_ID = /"id"\s*:\s*"(gen-[A-Za-z0-9_-]+)"/;
 
 export interface ProviderAttempt {
@@ -177,11 +179,16 @@ export function isModelHonored(
   if (model === null || !asked || asked.startsWith("openrouter/auto"))
     return null;
   const base = (value: string) => value.toLowerCase().split(":", 1)[0] ?? "";
-  // OpenRouter reports dated snapshots (`openai/gpt-4o-mini-2024-07-18`).
-  return [asked, ...(requested.models ?? [])].some(
-    (named) =>
-      base(model) === base(named) || base(model).startsWith(`${base(named)}-`)
-  );
+  const served = base(model);
+  // OpenRouter reports dated snapshots (`openai/gpt-4o-mini-2024-07-18`). Any
+  // other suffix names a different model (`gpt-4o` / `gpt-4o-mini`).
+  return [asked, ...(requested.models ?? [])].some((named) => {
+    const name = base(named);
+    return (
+      served === name ||
+      (served.startsWith(name) && SNAPSHOT_SUFFIX.test(served.slice(name.length)))
+    );
+  });
 }
 
 function asNumber(value: unknown): number | null {

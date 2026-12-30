@@ -99,6 +99,18 @@ describe("record shaping", () => {
     expect(isModelHonored("openai/gpt-4o", { model: "openrouter/auto" })).toBeNull();
   });
 
+  it("accepts only a date as the served model's extra suffix", () => {
+    const honored = (asked: string, served: string) => isModelHonored(served, { model: asked });
+    expect(honored("openai/gpt-4", "openai/gpt-4-0613")).toBe(true);
+    expect(honored("openai/gpt-4o", "openai/gpt-4o-2024-08-06")).toBe(true);
+    expect(honored("openai/gpt-4o:floor", "openai/gpt-4o")).toBe(true);
+    expect(honored("openai/gpt-4o", "openai/gpt-4o-mini")).toBe(false);
+    expect(honored("openai/gpt-4o", "openai/gpt-4o-mini-2024-07-18")).toBe(false);
+    expect(honored("openai/gpt-4", "openai/gpt-4-turbo")).toBe(false);
+    expect(honored("openai/gpt-4", "openai/gpt-4-turbo-2024-04-09")).toBe(false);
+    expect(isModelHonored("openai/gpt-4o-mini", { model: "openai/gpt-4o", models: ["openai/gpt-4o-mini"] })).toBe(true);
+  });
+
   it("flattens the generation record into attributes", () => {
     const attrs = provenanceAttributes(
       normalizeGenerationRecord(GEN_ID, GENERATION_RECORD, extractRequestedRouting(REQUEST_BODY))
