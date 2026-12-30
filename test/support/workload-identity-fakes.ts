@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { vi, type Mock } from "vitest";
+import { vi } from "vitest";
 
 import { OpenBoxClient, type OpenBoxClientOptions } from "../../src/client/index.js";
 
@@ -216,20 +216,18 @@ function abortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new DOMException("This operation was aborted", "AbortError");
 }
 
-type LogFn = (message: string) => void;
-
 export interface RecordingLogger {
-  info: Mock<LogFn>;
-  warn: Mock<LogFn>;
-  error: Mock<LogFn>;
+  info: ReturnType<typeof vi.fn>;
+  warn: ReturnType<typeof vi.fn>;
+  error: ReturnType<typeof vi.fn>;
   /** Every logged message, joined — for secret-absence assertions. */
   all(): string;
 }
 
 export function recordingLogger(): RecordingLogger {
-  const info = vi.fn<LogFn>();
-  const warn = vi.fn<LogFn>();
-  const error = vi.fn<LogFn>();
+  const info = vi.fn();
+  const warn = vi.fn();
+  const error = vi.fn();
   return {
     info,
     warn,
