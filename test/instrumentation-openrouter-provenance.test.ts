@@ -184,6 +184,18 @@ describe("generation lookup", () => {
     expect(seen).toHaveLength(2); // at 0 s and 0.5 s; the 1 s pause would pass the deadline
   });
 
+  it.each([404, 401, 503])("releases the body of an HTTP %i lookup", async (status) => {
+    let opened = 0;
+    let cancelled = 0;
+    const fetchImpl = (async () => {
+      opened += 1;
+      return new Response(new ReadableStream({ cancel: () => void (cancelled += 1) }), { status });
+    }) as typeof fetch;
+    await fetchGenerationRecord(GEN_ID, "Bearer k", "https://openrouter.ai", Date.now() + 1_000, fetchImpl, silentLogger);
+    expect(opened).toBeGreaterThan(0);
+    expect(cancelled).toBe(opened);
+  });
+
   it("makes no request once the budget is spent", async () => {
     const seen: string[] = [];
     const result = await fetchGenerationRecord(GEN_ID, "Bearer k", "https://openrouter.ai", Date.now() - 1, lookup(200, seen), silentLogger);

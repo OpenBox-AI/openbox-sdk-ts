@@ -408,6 +408,9 @@ export async function fetchGenerationRecord(
           signal: controller.signal
         })
       );
+      // An unread body keeps its connection open until garbage collection.
+      if (response.status !== 200)
+        await response.body?.cancel().catch(() => undefined);
       if (response.status === 404) continue; // not written yet
       if (response.status !== 200) {
         // 401/403 mean the key cannot read generation records; 5xx is
