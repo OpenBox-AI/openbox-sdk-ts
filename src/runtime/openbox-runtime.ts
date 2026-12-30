@@ -74,14 +74,18 @@ export class OpenBoxRuntime {
    * Evaluate + enforce a lifecycle event. BLOCK/HALT delegate to
    * `adapter.raiseLifecycleBlocked`; a guardrails failure raises before (and
    * instead of) driving approval. REQUIRE_APPROVAL drives
-   * `adapter.handleApproval` — resolving means approved.
+   * `adapter.handleApproval` — resolving means approved. `options.signal`
+   * cancels that approval wait (fails safe: the operation does not run).
    */
-  async evaluateLifecycle(event: EventEnvelope): Promise<EvaluationResult> {
+  async evaluateLifecycle(
+    event: EventEnvelope,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<EvaluationResult> {
     const { payload } = prepareLifecyclePayload(event, { privacy: this.config.privacy });
     const result = await this.client.evaluate(payload);
     if (verdictRequiresApproval(result.verdict)) {
       this.checkGuardrails(result);
-      await this.adapter.handleApproval(result, approvalContextFromEvent(event));
+      await this.adapter.handleApproval(result, approvalContextFromEvent(event), options.signal);
       return result;
     }
     const { workflowId, runId } = workflowRunIds(event);
