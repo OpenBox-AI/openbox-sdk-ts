@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { OpenBoxClient } from "../src/client/index.js";
+import { OpenBoxClient, type ClientLogger } from "../src/client/index.js";
 import { OpenBoxConfig, defaultInstrumentationConfig } from "../src/config/index.js";
 import { FakeAdapter, FakeCore } from "../src/conformance/index.js";
 import { ContextStore } from "../src/context/index.js";
@@ -220,7 +220,8 @@ describe("through the governed fetch", () => {
   function setUp(
     generationStatus: number,
     onLookup?: () => Promise<void>,
-    configInput: Parameters<typeof OpenBoxConfig.resolve>[0] = {}
+    configInput: Parameters<typeof OpenBoxConfig.resolve>[0] = {},
+    logger: ClientLogger = silentLogger
   ) {
     const lookups: string[] = [];
     globalThis.fetch = async (input: Parameters<typeof fetch>[0]) => {
@@ -237,17 +238,17 @@ describe("through the governed fetch", () => {
     const client = new OpenBoxClient(config.apiUrl, config.apiKey, { fetchImpl: fakeCore.fetchImpl, logger: silentLogger });
     const contextStore = new ContextStore();
     const runtime = new OpenBoxRuntime(config, { client, adapter: new FakeAdapter(), contextStore, logger: silentLogger });
-    const handle = installFetchHttpGovernancePatch({ runtime, logger: silentLogger });
+    const handle = installFetchHttpGovernancePatch({ runtime, logger });
     return { fakeCore, client, contextStore, handle, lookups };
   }
 
   const ctx = (runId: string) =>
     new ActivityContext({ workflowId: "wf-1", runId, activityId: "act-1", activityType: "llm_call" });
-  const callModel = () =>
+  const callModel = (body: string = REQUEST_BODY) =>
     fetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
       headers: { authorization: "Bearer sk-or-test", "content-type": "application/json" },
-      body: REQUEST_BODY
+      body
     });
   const provenanceSpans = (fakeCore: FakeCore) =>
     fakeCore.evaluateRequests
@@ -312,6 +313,18 @@ describe("through the governed fetch", () => {
     });
     await drainOpenRouterProvenance();
     expect(provenanceSpans(fakeCore)).toEqual([]);
+    handle.restore();
+  });
+
+  it("never rejects a completed fetch over a request body it cannot read", async () => {
+    const { lines, logger } = recordingLogger();
+    const { contextStore, handle, lookups } = setUp(200, undefined, {}, logger);
+    await contextStore.activityScope(ctx("run-odd"), async () => {
+      const response = await callModel('{"models":[{"toString":1}]}');
+      expect(await response.text()).toBe(RESPONSE_BODY);
+    });
+    expect(lookups).toEqual([]);
+    expect(lines.join("\n")).toContain("routing provenance could not be started");
     handle.restore();
   });
 

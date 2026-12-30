@@ -472,6 +472,18 @@ export interface ScheduleOpenRouterProvenanceOptions {
 export function scheduleOpenRouterProvenance(
   options: ScheduleOpenRouterProvenanceOptions
 ): void {
+  // The model call has already completed: whatever a request or response body
+  // holds, a failure here must not reject it.
+  try {
+    startLookup(options);
+  } catch (error) {
+    options.logger.warn(
+      `routing provenance could not be started: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
+
+function startLookup(options: ScheduleOpenRouterProvenanceOptions): void {
   if (!provenanceEnabled() || !isOpenRouterCall(options.url)) return;
   let session: { workflowId: string | null; runId: string | null };
   let send: (span: SpanRecord) => Promise<unknown>;
