@@ -52,7 +52,9 @@ export const LOOKUP_BUDGET_MS = 12_000;
 export const DRAIN_TIMEOUT_MS = LOOKUP_BUDGET_MS + 5_000;
 /** The date OpenRouter appends to the model it served. */
 const SNAPSHOT_SUFFIX = /^-\d{4}(-\d{2}-\d{2})?$/;
-const GENERATION_ID = /"id"\s*:\s*"(gen-[A-Za-z0-9_-]+)"/;
+/** Ids reach log lines, so only these characters are accepted. */
+const GENERATION_ID = /^gen-[A-Za-z0-9_-]+$/;
+const GENERATION_ID_FIELD = /"id"\s*:\s*"(gen-[A-Za-z0-9_-]+)"/;
 
 export interface ProviderAttempt {
   provider: string | null;
@@ -119,13 +121,13 @@ export function extractGenerationId(
     if (
       isRecord(data) &&
       typeof data["id"] === "string" &&
-      data["id"].startsWith("gen-")
+      GENERATION_ID.test(data["id"])
     )
       return data["id"];
   } catch {
     // SSE or partial body — fall through to the pattern.
   }
-  return GENERATION_ID.exec(responseBody)?.[1] ?? null;
+  return GENERATION_ID_FIELD.exec(responseBody)?.[1] ?? null;
 }
 
 /** What the caller asked for: model, model fallbacks, provider routing. */

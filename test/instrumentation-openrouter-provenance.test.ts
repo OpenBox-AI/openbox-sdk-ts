@@ -79,6 +79,12 @@ describe("record shaping", () => {
     expect(extractGenerationId(null)).toBeNull();
   });
 
+  it("rejects a generation id that could forge a log line", () => {
+    const body = JSON.stringify({ id: "gen-x\n[ERROR] forged" });
+    expect(extractGenerationId(body)).toBeNull();
+    expect(extractGenerationId(`data: ${body}\n\n`)).toBeNull();
+  });
+
   it("reads the requested routing", () => {
     expect(extractRequestedRouting(REQUEST_BODY)).toEqual({
       model: "openai/gpt-4o-mini",
