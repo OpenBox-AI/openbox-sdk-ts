@@ -183,7 +183,8 @@ export function installFetchHttpGovernancePatch(
     });
 
     // Routing provenance for OpenRouter calls: runs after the answer, off its
-    // critical path, inside this activity's scope. No-op for any other host.
+    // critical path, inside this activity's scope. No-op for any other host,
+    // or unless OPENBOX_OPENROUTER_PROVENANCE turns it on.
     scheduleOpenRouterProvenance({
       runtime,
       logger,

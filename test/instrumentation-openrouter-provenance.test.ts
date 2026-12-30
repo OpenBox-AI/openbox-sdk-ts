@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { OpenBoxClient, type ClientLogger } from "../src/client/index.js";
 import { OpenBoxConfig, defaultInstrumentationConfig } from "../src/config/index.js";
@@ -70,6 +70,13 @@ function recordingLogger() {
   };
   return { lines, logger: { warn: push, error: push, info: push } };
 }
+
+beforeEach(() => {
+  vi.stubEnv("OPENBOX_OPENROUTER_PROVENANCE", "true");
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("record shaping", () => {
   it("reads the generation id from JSON and from an SSE stream", () => {
@@ -361,19 +368,16 @@ describe("through the governed fetch", () => {
     handle.restore();
   });
 
-  it("is off when OPENBOX_OPENROUTER_PROVENANCE=false", async () => {
-    process.env["OPENBOX_OPENROUTER_PROVENANCE"] = "false";
-    try {
-      const { fakeCore, contextStore, handle } = setUp(200);
-      await contextStore.activityScope(ctx("run-4"), async () => {
-        await (await callModel()).text();
-      });
-      await drainOpenRouterProvenance();
-      expect(provenanceSpans(fakeCore)).toEqual([]);
-      handle.restore();
-    } finally {
-      delete process.env["OPENBOX_OPENROUTER_PROVENANCE"];
-    }
+  it.each([undefined, "", "false", "0"])("is off unless turned on (OPENBOX_OPENROUTER_PROVENANCE=%s)", async (value) => {
+    vi.stubEnv("OPENBOX_OPENROUTER_PROVENANCE", value);
+    const { fakeCore, contextStore, handle, lookups } = setUp(200);
+    await contextStore.activityScope(ctx("run-4"), async () => {
+      await (await callModel()).text();
+    });
+    await drainOpenRouterProvenance();
+    expect(lookups).toEqual([]);
+    expect(provenanceSpans(fakeCore)).toEqual([]);
+    handle.restore();
   });
 });
 

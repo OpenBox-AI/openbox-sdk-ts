@@ -295,14 +295,19 @@ exactly what each target blocks vs. passes through unblocked (the `redis` and
 
 ### OpenRouter routing provenance
 
-With the instrumentation installed, a governed `fetch` to `openrouter.ai` made
-inside an activity also reports which upstream provider served it. After the
-response arrives, the SDK sends Core an `llm_provenance` span carrying
-`gen_ai.generation.id`, the upstream provider and served model, cost and token
-usage, finish reason, and whether the requested model and `provider.only`
-routing were honoured (`gen_ai.*`, `openbox.routing.*`, `openbox.model.*`). The
-dashboard's Provenance tab, shown for agents whose workflow engine is OpenRouter,
-aggregates these spans. Attribute names match the Python base SDK.
+**Off by default.** Set `OPENBOX_OPENROUTER_PROVENANCE=true` to turn it on.
+**Each OpenRouter call then costs one extra metered evaluate**, the one that
+carries its provenance span.
+
+With it on and the instrumentation installed, a governed `fetch` to
+`openrouter.ai` made inside an activity also reports which upstream provider
+served it. After the response arrives, the SDK sends Core an `llm_provenance`
+span carrying `gen_ai.generation.id`, the upstream provider and served model,
+cost and token usage, finish reason, and whether the requested model and
+`provider.only` routing were honoured (`gen_ai.*`, `openbox.routing.*`,
+`openbox.model.*`). The dashboard's Provenance tab, shown for agents whose
+workflow engine is OpenRouter, aggregates these spans. Attribute names match the
+Python base SDK.
 
 - The lookup runs after the answer, off its critical path, and reuses the call's
   own `Authorization` header — no extra key is needed.
@@ -318,8 +323,9 @@ aggregates these spans. Attribute names match the Python base SDK.
   does not close its sessions.
 - Framework SDKs with their own hook pipeline can call
   `scheduleOpenRouterProvenance({ session, send, ... })` instead of relying on
-  the built-in `fetch` patch.
-- Set `OPENBOX_OPENROUTER_PROVENANCE=false` to turn it off.
+  the built-in `fetch` patch. The same variable turns it on.
+- Nothing is looked up while `instrumentation.completedTelemetryEnabled` is
+  `false`, since the span would not be sent.
 
 ## Public exports
 

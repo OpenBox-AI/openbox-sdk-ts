@@ -19,8 +19,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   fixed 12-second budget (`LOOKUP_BUDGET_MS`, counted from the end of the
   model call) and otherwise sends the provenance in the completion response
   itself; a rejected lookup (401/403/5xx) is logged with its status. Attribute
-  names match the Python base SDK and the OpenRouter TypeScript SDK. Disable
-  with `OPENBOX_OPENROUTER_PROVENANCE=false`.
+  names match the Python base SDK and the OpenRouter TypeScript SDK. **Off by
+  default**: set `OPENBOX_OPENROUTER_PROVENANCE=true` to turn it on. Each
+  OpenRouter call then costs one extra metered evaluate, the one that carries
+  the span. Nothing is looked up while completed telemetry is disabled.
 - `HookType.LLM_PROVENANCE`, and `drainOpenRouterProvenance()` plus the record
   helpers exported from `@openbox-ai/openbox-sdk-ts/instrumentation`.
 

@@ -11,7 +11,8 @@
  *   the data region, latency and every fallback attempt — but is published
  *   late, measured on live anywhere from a few seconds to over a minute.
  *
- * For each governed `fetch` to OpenRouter made inside an activity, this module
+ * Off unless `OPENBOX_OPENROUTER_PROVENANCE` is `true`. When on, for each
+ * governed `fetch` to OpenRouter made inside an activity, this module
  * reads the response, tries the generation record within a fixed budget, and
  * sends Core one completed hook span carrying `gen_ai.generation.id` plus the
  * `gen_ai.*` / `openbox.*` attributes below — from the record when it arrived
@@ -91,11 +92,12 @@ export interface RoutingProvenance {
 
 type GenerationOutcome = "found" | "late" | "rejected";
 
+/** Opt-in, because the span of each OpenRouter call is an extra metered evaluate. */
 function provenanceEnabled(): boolean {
   const value = (process.env["OPENBOX_OPENROUTER_PROVENANCE"] ?? "")
     .trim()
     .toLowerCase();
-  return !["0", "false", "no", "off"].includes(value);
+  return ["1", "true", "yes", "on"].includes(value);
 }
 
 /** True for a call to OpenRouter that is not itself a generation lookup. */
@@ -465,7 +467,7 @@ export interface ScheduleOpenRouterProvenanceOptions {
 
 /**
  * Start collecting provenance for one completed OpenRouter call. No-op unless
- * the call went to OpenRouter inside a bound activity and the response carried
+ * `OPENBOX_OPENROUTER_PROVENANCE` turns it on, the call went to OpenRouter inside a bound activity and the response carried
  * a generation id. Returns immediately; must be called inside the caller's
  * activity scope so the span is attributed to that activity.
  */
