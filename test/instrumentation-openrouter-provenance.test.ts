@@ -328,6 +328,27 @@ describe("through the governed fetch", () => {
     handle.restore();
   });
 
+  it("does not spend the closing event's retry budget on the drain", async () => {
+    const { fakeCore, contextStore, handle } = setUp(200, () => new Promise((resolve) => setTimeout(resolve, 1_200)));
+    await contextStore.activityScope(ctx("run-budget"), async () => {
+      await (await callModel()).text();
+    });
+    let attempts = 0;
+    const closing = new OpenBoxClient("https://core.test", "obx_test_prov", {
+      timeoutSeconds: 1,
+      logger: silentLogger,
+      fetchImpl: (input, init) => {
+        attempts += 1;
+        if (attempts === 1) return Promise.resolve(new Response("", { status: 503 }));
+        return fakeCore.fetchImpl(input, init);
+      }
+    });
+    const result = await closing.evaluate({ event_type: "WorkflowCompleted", workflow_id: "wf-1", run_id: "run-budget" });
+    expect(attempts).toBe(2);
+    expect(result.fallbackUsed).toBe(false);
+    handle.restore();
+  });
+
   it("looks nothing up when completed telemetry is off", async () => {
     const { contextStore, handle, lookups } = setUp(200, undefined, {
       instrumentation: { ...defaultInstrumentationConfig(), completedTelemetryEnabled: false }
