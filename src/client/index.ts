@@ -72,6 +72,7 @@ import type {
 // of recursing into evaluating its own evaluate/approval/auth-validate calls.
 // `recursion-guard.ts` is a dependency-free leaf (only `node:async_hooks`),
 // so this import cannot create a cycle back through `runtime`/`instrumentation`.
+import { drainOpenRouterProvenance } from "../instrumentation/openrouter-provenance.js";
 import { runAsInternal } from "../instrumentation/recursion-guard.js";
 import {
   assertPrivateKeyMatchesDocument,
@@ -247,6 +248,26 @@ function isV3ContractError(response: Response): boolean {
  */
 function redirectPolicy(prepared: PreparedRequest): { redirect?: "manual" } {
   return prepared.contractVersion === 3 ? { redirect: "manual" } : {};
+}
+
+const SESSION_CLOSING_EVENTS = new Set(["WorkflowCompleted", "WorkflowFailed"]);
+
+/**
+ * Let this session's in-flight OpenRouter provenance reach Core before the
+ * session closes. The last model call's lookup finishes after the workflow
+ * returns, and Core does not record spans that arrive after the closing event.
+ * Only the closing session's lookups are awaited, bounded by the lookup budget.
+ */
+async function drainProvenanceBeforeClose(payload: JsonValue): Promise<void> {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return;
+  const eventType = payload["event_type"];
+  if (typeof eventType !== "string" || !SESSION_CLOSING_EVENTS.has(eventType)) return;
+  const workflowId = payload["workflow_id"];
+  const runId = payload["run_id"];
+  await drainOpenRouterProvenance({
+    workflowId: typeof workflowId === "string" ? workflowId : null,
+    runId: typeof runId === "string" ? runId : null
+  });
 }
 
 export interface ClientLogger {
@@ -705,18 +726,23 @@ export class OpenBoxClient {
    *   object) → a contract violation: throws under every policy. A 2xx whose body breaks off while being read is an outage.
    * Every fail-open is logged at ERROR. On v3, a workload-acquisition failure
    * throws before any request and a redirect is refused (thrown).
+   *
+   * A session's closing event first waits for its pending OpenRouter
+   * provenance; that wait does not count against the timeout or the retries.
    */
-  async evaluate(payload: JsonValue): Promise<EvaluationResult> {
-    // One event for every attempt, taken before the first await: the caller may
-    // change its object while identity setup or a backoff runs, and Core answers
-    // a different body under a used key with 409 instead of the stored verdict.
-    const event = jsonSnapshot(payload);
+  async evaluate(payload: JsonValue): Promise<EvaluationResult>;
+  // One event for every attempt, taken as a default so that it is ready before
+  // the first await: the caller may change its object while the drain, identity
+  // setup or a backoff runs, and Core answers a different body under a used key
+  // with 409 instead of the stored verdict.
+  async evaluate(payload: JsonValue, event: JsonValue = jsonSnapshot(payload)): Promise<EvaluationResult> {
+    await drainProvenanceBeforeClose(payload);
     // One key for every attempt: once attempt 1 has completed, Core replays its
     // verdict for the same key instead of evaluating again. A retry sent while
     // attempt 1 is still running on Core is NOT deduplicated, but it is metered
     // once: Core bills by X-Request-ID and invents a new one when it is absent.
     const idempotencyKey = globalThis.crypto.randomUUID();
-    // The retry budget counts from the call's start, identity setup included.
+    // The retry budget starts after the drain and includes identity setup.
     const deadline = performance.now() + this.timeoutMs;
     for (let attempt = 1; ; attempt += 1) {
       // Re-prepared per attempt: a fresh signature/nonce (a replayed nonce is
